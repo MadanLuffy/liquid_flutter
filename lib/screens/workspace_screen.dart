@@ -35,6 +35,7 @@ import '../widgets/workspace/export_modals.dart';
 import '../widgets/workspace/link_map_modal.dart';
 import '../widgets/workspace/ocr_queue_panel.dart';
 import '../widgets/workspace/page_editor_modal.dart';
+import '../widgets/workspace/tag_manager_modal.dart';
 import '../workspace/document_annotations.dart';
 import '../workspace/excerpt_resize.dart';
 import '../workspace/link_geometry.dart';
@@ -1136,6 +1137,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               },
             );
           },
+        ),
+        PaletteCommand(
+          id: 'tag_manager',
+          label: 'Manage Custom Tags',
+          icon: Icons.label_outline_rounded,
+          run: () => showTagManagerModal(context),
         ),
         PaletteCommand(
           id: 'link_map',

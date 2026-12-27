@@ -38,6 +38,34 @@ String initialsOf(String value) {
 // Settings
 // ---------------------------------------------------------------------------
 
+class CustomTag {
+  final String id;
+  String label;
+  int color;
+  String category;
+
+  CustomTag({
+    required this.id,
+    required this.label,
+    required this.color,
+    this.category = 'General',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'label': label,
+        'color': color,
+        'category': category,
+      };
+
+  factory CustomTag.fromJson(Map<String, dynamic> json) => CustomTag(
+        id: json['id'] as String? ?? newId('tag_'),
+        label: json['label'] as String? ?? 'Tag',
+        color: (json['color'] as num?)?.toInt() ?? 0xFF2563EB,
+        category: json['category'] as String? ?? 'General',
+      );
+}
+
 class AppSettings {
   bool showWorkspaceGrid;
   bool snapToGrid;
@@ -47,6 +75,7 @@ class AppSettings {
   bool pdfNight;
   bool trackpadPinchSqueeze;
   double pdfZoom;
+  List<CustomTag> customTags;
 
   AppSettings({
     this.showWorkspaceGrid = true,
@@ -57,7 +86,8 @@ class AppSettings {
     this.pdfNight = false,
     this.trackpadPinchSqueeze = false,
     this.pdfZoom = 1.0,
-  });
+    List<CustomTag>? customTags,
+  }) : customTags = customTags ?? [];
 
   Map<String, dynamic> toJson() => {
         'showWorkspaceGrid': showWorkspaceGrid,
@@ -68,6 +98,8 @@ class AppSettings {
         'pdfNight': pdfNight,
         'trackpadPinchSqueeze': trackpadPinchSqueeze,
         'pdfZoom': pdfZoom,
+        if (customTags.isNotEmpty)
+          'customTags': customTags.map((t) => t.toJson()).toList(),
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
@@ -79,6 +111,10 @@ class AppSettings {
         pdfNight: json['pdfNight'] as bool? ?? false,
         trackpadPinchSqueeze: json['trackpadPinchSqueeze'] as bool? ?? false,
         pdfZoom: (json['pdfZoom'] as num?)?.toDouble() ?? 1.0,
+        customTags: ((json['customTags'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => CustomTag.fromJson(Map<String, dynamic>.from(e)))
+            .toList(),
       );
 }
 

@@ -150,6 +150,50 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
     _save();
   }
 
+  void _duplicateSelected() {
+    if (_selected.length != 1) return;
+    _ensureOrder();
+    final srcPage = _selected.first;
+    _recordBeforeEdit();
+    widget.doc.pageCount += 1;
+    final newPage = widget.doc.pageCount;
+    widget.doc.pageTexts[newPage] = widget.doc.pageTexts[srcPage] ?? '';
+    final srcLines = widget.doc.pageTextLines[srcPage];
+    if (srcLines != null && srcLines.isNotEmpty) {
+      widget.doc.pageTextLines[newPage] = [
+        for (final l in srcLines) DocTextLine.fromJson(l.toJson())!,
+      ];
+    }
+    if (widget.doc.pageRotations.containsKey(srcPage)) {
+      widget.doc.pageRotations[newPage] = widget.doc.pageRotations[srcPage]!;
+    }
+    final idx = widget.doc.pageOrder.indexOf(srcPage);
+    widget.doc.pageOrder.insert(
+      idx >= 0 ? idx + 1 : widget.doc.pageOrder.length,
+      newPage,
+    );
+    _selected
+      ..clear()
+      ..add(newPage);
+    _save();
+  }
+
+  void _deleteSelected() {
+    if (_selected.isEmpty) return;
+    _ensureOrder();
+    if (_selected.length >= widget.doc.pageOrder.length) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cannot delete every page in a document.')),
+      );
+      return;
+    }
+    _recordBeforeEdit();
+    widget.doc.pageOrder.removeWhere(_selected.contains);
+    widget.doc.hiddenPages.removeWhere(_selected.contains);
+    _selected.clear();
+    _save();
+  }
+
   Future<void> _splitToNewDoc() async {
     if (_selected.isEmpty) return;
     _recordBeforeEdit();
@@ -355,6 +399,10 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
                     _toolBtn(Icons.visibility_off_outlined, 'Hide / Restore', _toggleHideSelected,
                         enabled: _selected.isNotEmpty),
                     _toolBtn(Icons.add_box_outlined, 'Insert blank', _insertBlankPage),
+                    _toolBtn(Icons.copy_all_outlined, 'Duplicate', _duplicateSelected,
+                        enabled: _selected.length == 1),
+                    _toolBtn(Icons.delete_outline_rounded, 'Delete', _deleteSelected,
+                        enabled: _selected.isNotEmpty),
                     _toolBtn(Icons.content_cut_rounded, 'Split to new doc', _splitToNewDoc,
                         enabled: _selected.isNotEmpty),
                     const SizedBox(width: 8),
