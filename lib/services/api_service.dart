@@ -156,6 +156,11 @@ class ApiService {
           host == '::1') {
         return 'http://127.0.0.1:3002';
       }
+      // On HTTPS deployments without BRIEFLY_API_URL, use same-origin so
+      // reverse-proxied /api routes work without mixed-content errors.
+      if (Uri.base.scheme == 'https') {
+        return Uri.base.origin;
+      }
       return 'http://$host:3002';
     }
     if (defaultTargetPlatform == TargetPlatform.android) {

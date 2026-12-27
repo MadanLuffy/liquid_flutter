@@ -2,10 +2,11 @@
     <!-- Required for the Briefly API, sharing, community and web-page fetch. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="liquid_flutter"
+        android:label="Briefly"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config">
         <activity
             android:name=".MainActivity"
             android:exported="true"
