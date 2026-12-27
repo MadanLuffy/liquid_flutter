@@ -2,9 +2,79 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import '../models/app_models.dart';
+import 'api_service.dart';
 import 'storage_service.dart';
+
+/// Converts OCR word bounding boxes (`{text, x, y, w, h}` in pixel space) into
+/// normalized 0..1 [DocTextLine] entries so search, lasso, and highlights work
+/// seamlessly on scanned pages.
+List<DocTextLine> ocrWordBoxesToDocTextLines({
+  required List<Map<String, dynamic>> boxes,
+  required double imageWidth,
+  required double imageHeight,
+}) {
+  if (boxes.isEmpty || imageWidth <= 0 || imageHeight <= 0) return const [];
+  return [
+    for (final b in boxes)
+      if ((b['text'] as String?)?.trim().isNotEmpty ?? false)
+        DocTextLine(
+          text: (b['text'] as String).trim(),
+          left: (((b['x'] as num?)?.toDouble() ?? 0) / imageWidth).clamp(0.0, 1.0),
+          top: (((b['y'] as num?)?.toDouble() ?? 0) / imageHeight).clamp(0.0, 1.0),
+          width: (((b['w'] as num?)?.toDouble() ?? 0) / imageWidth).clamp(0.0, 1.0),
+          height: (((b['h'] as num?)?.toDouble() ?? 0) / imageHeight).clamp(0.0, 1.0),
+        ),
+  ];
+}
+
+/// Optional HTTP server OCR backend calling `${ApiService.baseUrl}/api/ocr`.
+class HttpServerOcrBackend implements OcrBackend {
+  const HttpServerOcrBackend();
+
+  @override
+  String get name => 'server-ocr';
+
+  @override
+  bool get isAvailable => ApiService.hasToken;
+
+  @override
+  Future<OcrPageResult> recognizePage(
+    Uint8List pngBytes, {
+    String language = 'eng',
+  }) async {
+    final resp = await http.post(
+      Uri.parse('${ApiService.baseUrl}/api/ocr'),
+      headers: {
+        'Content-Type': 'application/json',
+        if (ApiService.token != null && ApiService.token!.isNotEmpty)
+          'Authorization': 'Bearer ${ApiService.token}',
+      },
+      body: jsonEncode({
+        'imageBase64': base64Encode(pngBytes),
+        'language': language,
+      }),
+    );
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw ApiException('Server OCR failed (${resp.statusCode})', status: resp.statusCode);
+    }
+    final data = jsonDecode(resp.body) as Map<String, dynamic>;
+    final rawBoxes = (data['boxes'] as List?)
+            ?.whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList() ??
+        const [];
+    final w = (data['width'] as num?)?.toDouble() ?? 1.0;
+    final h = (data['height'] as num?)?.toDouble() ?? 1.0;
+    return OcrPageResult(
+      text: data['text'] as String? ?? '',
+      lines: ocrWordBoxesToDocTextLines(boxes: rawBoxes, imageWidth: w, imageHeight: h),
+      confidence: (data['confidence'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+}
 
 /// Represents one OCR line result mapped back into normalized 0..1 page space.
 class OcrPageResult {

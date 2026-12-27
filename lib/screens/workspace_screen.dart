@@ -11,6 +11,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
+import '../models/sync_collab_models.dart';
+import '../services/advanced_export_service.dart';
 import '../services/auth_service.dart';
 import '../services/doc_import_service.dart';
 import '../services/export_service.dart';
@@ -24,6 +26,7 @@ import '../services/pdf_text_extractor.dart';
 import '../services/search_index.dart';
 import '../services/search_service.dart';
 import '../services/storage_service.dart';
+import '../services/sync_engine.dart';
 import '../services/theme_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_modals.dart';
@@ -31,12 +34,15 @@ import '../widgets/app_widgets.dart';
 import '../widgets/brand_mark.dart';
 import '../widgets/ink_painting.dart';
 import '../widgets/workspace/case_intel_drawer.dart';
+import '../widgets/workspace/comments_panel.dart';
 import '../widgets/workspace/counsel_chat.dart';
 import '../widgets/workspace/export_modals.dart';
 import '../widgets/workspace/global_search_modal.dart';
 import '../widgets/workspace/link_map_modal.dart';
 import '../widgets/workspace/ocr_queue_panel.dart';
 import '../widgets/workspace/page_editor_modal.dart';
+import '../widgets/workspace/redaction_modal.dart';
+import '../widgets/workspace/sync_status_pill.dart';
 import '../widgets/workspace/tag_manager_modal.dart';
 import '../widgets/workspace/transcript_modal.dart';
 import '../workspace/document_annotations.dart';
@@ -210,6 +216,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   bool _sbConnOpen = true;
   bool _sbBmOpen = false;
 
+  // Collaboration comments persisted per matter
+  List<MatterComment> _comments = [];
+
+  void _loadComments() {
+    final raw =
+        StorageService.instance.getString('comments_${widget.matter.id}');
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final list = jsonDecode(raw) as List;
+      _comments = list
+          .whereType<Map>()
+          .map((m) => MatterComment.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+    } catch (_) {}
+  }
+
+  void _saveComments() {
+    unawaited(
+      StorageService.instance.setString(
+        'comments_${widget.matter.id}',
+        jsonEncode(_comments.map((c) => c.toJson()).toList()),
+      ),
+    );
+  }
+
   // Undo / Redo snapshot stacks
   final List<String> _undoStack = [];
   final List<String> _redoStack = [];
@@ -234,6 +265,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       _activePage = vis.isNotEmpty ? vis.first : 1;
     }
     _refreshIntelCaches();
+    _loadComments();
+    SyncEngine.instance.init();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _lib.touchMatter(widget.matter);
@@ -1248,6 +1281,58 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               _lib.saveMatter(widget.matter);
             },
           ),
+        ),
+        PaletteCommand(
+          id: 'comments_panel',
+          label: 'Comments & Threads (${_comments.length})',
+          icon: Icons.forum_outlined,
+          run: () => showCommentsPanel(
+            context,
+            matterId: widget.matter.id,
+            currentAuthor: _auth.user?.email ?? 'Guest',
+            comments: _comments,
+            activeCardId: _selectedCardId,
+            activeDocId: _activeDoc?.id,
+            activePage: _activePage,
+            onChanged: _saveComments,
+          ),
+        ),
+        if (_activeDoc != null)
+          PaletteCommand(
+            id: 'redactions',
+            label: 'Redactions (mark & apply on current page)',
+            icon: Icons.visibility_off_outlined,
+            run: () => showRedactionModal(
+              context,
+              matter: widget.matter,
+              doc: _activeDoc!,
+              page: _activePage,
+              initialRectNorm: _pendingSelection?.rectNorm,
+            ),
+          ),
+        PaletteCommand(
+          id: 'export_annotated_pdf',
+          label: 'Export Annotated PDF (redaction-safe)',
+          icon: Icons.picture_as_pdf_outlined,
+          run: () async {
+            await saveAnnotatedPdfExport(widget.matter);
+            if (mounted) showAppToast(context, 'Annotated PDF exported.');
+          },
+        ),
+        PaletteCommand(
+          id: 'export_workspace_map_pdf',
+          label: 'Export Workspace Map PDF',
+          icon: Icons.map_outlined,
+          run: () async {
+            await saveWorkspaceMapPdfExport(widget.matter);
+            if (mounted) showAppToast(context, 'Workspace Map PDF exported.');
+          },
+        ),
+        PaletteCommand(
+          id: 'sync_now',
+          label: 'Sync Now (${SyncEngine.instance.pendingCount} pending)',
+          icon: Icons.sync_rounded,
+          run: () => SyncEngine.instance.flush(),
         ),
         PaletteCommand(
           id: 'case_intel',
@@ -2282,6 +2367,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           ),
                           minimumSize: const Size(0, 34),
                         ),
+                      ),
+                      const SizedBox(width: 6),
+                      const SyncStatusPill(),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        tooltip: 'Comments & Threads (${_comments.length})',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => showCommentsPanel(
+                          context,
+                          matterId: widget.matter.id,
+                          currentAuthor: _auth.user?.email ?? 'Guest',
+                          comments: _comments,
+                          activeCardId: _selectedCardId,
+                          activeDocId: _activeDoc?.id,
+                          activePage: _activePage,
+                          onChanged: _saveComments,
+                        ),
+                        icon: const Icon(Icons.forum_outlined, size: 17),
                       ),
                       IconButton(
                         tooltip: 'Toggle theme',
@@ -6972,8 +7075,33 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         _stackDropTargetId == stackRep.id;
     final linkingTarget = _linkingFromId != null && _linkingFromId != e.id;
 
+    Widget wrapCardInk(Widget card) {
+      final hasCardInk = widget.matter.strokes.any(
+        (s) => s.targetKind == 'card' && s.targetId == e.id,
+      );
+      if (!hasCardInk) return card;
+      return Stack(
+        children: [
+          card,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _CardInkPainter(
+                  allStrokes: widget.matter.strokes,
+                  cardId: e.id,
+                  cache: _wsInkCache,
+                  repaint: _wsInkRepaint,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
     Widget wrapStackShell(Widget card) {
-      if (!stackCollapsed) return card;
+      final inked = wrapCardInk(card);
+      if (!stackCollapsed) return inked;
       Widget edge(double offset, double opacity) {
         return Positioned(
           left: offset,
@@ -6999,7 +7127,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         children: [
           edge(10, context.isDark ? 0.45 : 0.72),
           edge(5, context.isDark ? 0.62 : 0.88),
-          card,
+          inked,
         ],
       );
     }
@@ -7950,6 +8078,62 @@ class _PolygonClipper extends CustomClipper<Path> {
   @override
   bool shouldReclip(covariant _PolygonClipper oldClipper) =>
       oldClipper.normalizedPoints != normalizedPoints;
+}
+
+class _CardInkPainter extends CustomPainter {
+  final List<CanvasStroke> allStrokes;
+  final String cardId;
+  final InkPathCache cache;
+
+  _CardInkPainter({
+    required this.allStrokes,
+    required this.cardId,
+    required this.cache,
+    super.repaint,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final sx = size.width;
+    final sy = size.height;
+    final key = '${sx.round()}x${sy.round()}';
+    for (final s in allStrokes) {
+      if (s.targetKind != 'card' || s.targetId != cardId || s.points.isEmpty) {
+        continue;
+      }
+      final hl = s.highlighter;
+      final color = hl ? s.ink.withValues(alpha: 0.34) : s.ink;
+      if (s.points.length == 1) {
+        canvas.drawCircle(
+          Offset(s.points[0].dx * sx, s.points[0].dy * sy),
+          s.width * 0.5,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
+        continue;
+      }
+      final path = cache.fetch(
+        'card_${s.id}_$key',
+        () => buildSmoothInkPath(s.points, scaleX: sx, scaleY: sy),
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = color
+          ..strokeWidth = s.width
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _CardInkPainter old) =>
+      old.cardId != cardId ||
+      old.cache != cache ||
+      !sameInkStrokes(old.allStrokes, allStrokes);
 }
 
 class _RectOverlayPainter extends CustomPainter {
