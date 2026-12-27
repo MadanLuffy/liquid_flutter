@@ -16,6 +16,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_modals.dart';
 import '../widgets/app_widgets.dart';
 import '../widgets/brand_mark.dart';
+import '../widgets/workspace/global_search_modal.dart';
 import 'auth_screen.dart';
 import 'notebook_screen.dart';
 import 'workspace_screen.dart';
@@ -1197,7 +1198,24 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: 'Search all matters, docs & notes',
+                  onPressed: () => showGlobalSearchModal(
+                    context,
+                    matters: _lib.visibleMatters,
+                    onOpenResult: (matter, docId, page) {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => WorkspaceScreen(matter: matter),
+                        ),
+                      );
+                    },
+                  ),
+                  icon: const Icon(Icons.travel_explore_rounded, size: 19),
+                  visualDensity: VisualDensity.compact,
+                ),
+                const SizedBox(width: 6),
               ],
               if (_view == HomeView.notebooks) ...[
                 _primaryGradientBtn(

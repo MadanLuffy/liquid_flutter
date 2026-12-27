@@ -1,13 +1,19 @@
+import 'dart:async';
+import 'dart:convert';
+
 import '../models/app_models.dart';
 import 'search_index.dart';
+import 'storage_service.dart';
 
 /// Cached matter-level and library-wide full-text search service backed by
-/// [SearchEngine]. Re-indexes only when a matter's document revision changes.
+/// [SearchEngine]. Re-indexes only when a matter's document revision changes
+/// and persists lightweight index snapshots in Hive via [StorageService].
 class SearchService {
   SearchService._();
 
   static final SearchService instance = SearchService._();
 
+  static const String _keyPrefix = 'search_idx_';
   final Map<String, ({int stamp, SearchEngine engine})> _matterCache = {};
 
   int _stampFor(Matter matter) {
@@ -18,6 +24,15 @@ class SearchService {
       h = h * 31 + d.pageTexts.length;
     }
     return h ^ matter.excerpts.length ^ matter.notes.length;
+  }
+
+  void _persistSnapshot(String matterId, int stamp) {
+    unawaited(
+      StorageService.instance.setString(
+        '$_keyPrefix$matterId',
+        jsonEncode({'stamp': stamp, 'ts': nowMs()}),
+      ),
+    );
   }
 
   SearchEngine engineForMatter(Matter matter) {
@@ -38,6 +53,7 @@ class SearchService {
       }
     }
     _matterCache[matter.id] = (stamp: stamp, engine: engine);
+    _persistSnapshot(matter.id, stamp);
     return engine;
   }
 

@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../services/auth_service.dart';
+import '../services/doc_import_service.dart';
 import '../services/export_service.dart';
 import '../services/file_pick_helper.dart';
 import '../services/intel_service.dart';
@@ -32,14 +33,17 @@ import '../widgets/ink_painting.dart';
 import '../widgets/workspace/case_intel_drawer.dart';
 import '../widgets/workspace/counsel_chat.dart';
 import '../widgets/workspace/export_modals.dart';
+import '../widgets/workspace/global_search_modal.dart';
 import '../widgets/workspace/link_map_modal.dart';
 import '../widgets/workspace/ocr_queue_panel.dart';
 import '../widgets/workspace/page_editor_modal.dart';
 import '../widgets/workspace/tag_manager_modal.dart';
+import '../widgets/workspace/transcript_modal.dart';
 import '../workspace/document_annotations.dart';
 import '../workspace/excerpt_resize.dart';
 import '../workspace/link_geometry.dart';
 import '../workspace/selection_geometry.dart';
+import '../workspace/shape_snap.dart';
 import '../workspace/workspace_camera.dart';
 
 class _TextSel {
@@ -106,6 +110,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   MatterDoc? _activeDoc;
   final List<MatterDoc> _compareDocs = [];
   final Map<String, ScrollController> _compareScrollCtrls = {};
+  double _mainPaneFlex = 1.0;
+  bool _shapeSnapEnabled = true;
   bool _syncCompareScroll = false;
   bool _syncingScroll = false;
   int _searchHitIndex = 0;
@@ -705,21 +711,51 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   Future<void> _pickAndImportPdfs() async {
     try {
       final files = await pickDocumentFiles(
-        dialogTitle: 'Import PDFs',
-        extensions: const ['pdf'],
+        dialogTitle: 'Import documents (PDF, DOCX/TXT/MD/HTML/EML, Images)',
+        extensions: const [
+          'pdf',
+          'txt',
+          'md',
+          'html',
+          'htm',
+          'eml',
+          'png',
+          'jpg',
+          'jpeg',
+        ],
         allowMultiple: true,
       );
       if (files.isEmpty) return;
-      if (mounted) showAppToast(context, 'Importing ${files.length} PDF(s)...');
+      if (mounted) {
+        showAppToast(context, 'Importing ${files.length} document(s)...');
+      }
       MatterDoc? firstImported;
       var importedCount = 0;
       for (final f in files) {
         if (f.bytes.isEmpty) continue;
-        final doc = await _lib.addPdfToMatter(widget.matter, f.name, f.bytes);
+        final isPdf = f.name.toLowerCase().endsWith('.pdf');
+        MatterDoc? doc;
+        if (isPdf) {
+          doc = await _lib.addPdfToMatter(widget.matter, f.name, f.bytes);
+        } else {
+          final converted = await convertFileForImport(f.name, f.bytes);
+          if (converted != null) {
+            doc = await _lib.addPdfToMatter(
+              widget.matter,
+              converted.name.endsWith('.pdf')
+                  ? converted.name
+                  : '${converted.name}.pdf',
+              converted.pdfBytes,
+            );
+            if (doc != null && converted.pageTexts.isNotEmpty) {
+              doc.pageTexts.addAll(converted.pageTexts);
+              await _lib.saveMatter(widget.matter);
+            }
+          }
+        }
         if (doc != null) {
           firstImported ??= doc;
           importedCount++;
-          // Auto-queue pages with no extracted text for OCR.
           OcrService.instance.enqueueEmptyPages(widget.matter, doc);
         }
       }
@@ -1137,6 +1173,43 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               },
             );
           },
+        ),
+        PaletteCommand(
+          id: 'global_search',
+          label: 'Search All Matters (global library search)',
+          icon: Icons.travel_explore_rounded,
+          run: () => showGlobalSearchModal(
+            context,
+            matters: _lib.visibleMatters,
+            onOpenResult: (matter, docId, page) {
+              if (matter.id == widget.matter.id && docId != null) {
+                _jumpToDocPage(docId, page ?? 1);
+              } else {
+                Navigator.of(context).pushReplacement(
+                  MaterialPageRoute(
+                    builder: (_) => WorkspaceScreen(matter: matter),
+                  ),
+                );
+              }
+            },
+          ),
+        ),
+        if (_activeDoc != null)
+          PaletteCommand(
+            id: 'transcript_view',
+            label: 'Open Deposition Transcript Viewer (current page)',
+            icon: Icons.subtitles_outlined,
+            run: () => showTranscriptModal(
+              context,
+              doc: _activeDoc!,
+              page: _activePage,
+            ),
+          ),
+        PaletteCommand(
+          id: 'toggle_shape_snap',
+          label: 'Shape snap (${_shapeSnapEnabled ? "ON" : "OFF"})',
+          icon: Icons.pentagon_outlined,
+          run: () => setState(() => _shapeSnapEnabled = !_shapeSnapEnabled),
         ),
         PaletteCommand(
           id: 'tag_manager',
@@ -3040,13 +3113,35 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               children: [
                 Row(
                   children: [
-                    Expanded(child: _buildSingleReader(doc, isCompare: false)),
+                    Expanded(
+                      flex: (_mainPaneFlex * 100).round().clamp(30, 300),
+                      child: _buildSingleReader(doc, isCompare: false),
+                    ),
                     for (var ci = 0; ci < _compareDocs.length; ci++) ...[
-                      Container(
-                        width: 2,
-                        color: AppTheme.brand.withValues(alpha: 0.4),
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragUpdate: (d) {
+                          setState(() {
+                            _mainPaneFlex =
+                                (_mainPaneFlex + d.delta.dx / 400).clamp(0.4, 2.5);
+                          });
+                        },
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.resizeColumn,
+                          child: Container(
+                            width: 6,
+                            color: AppTheme.brand.withValues(alpha: 0.22),
+                            child: Center(
+                              child: Container(
+                                width: 1.5,
+                                color: AppTheme.brand.withValues(alpha: 0.65),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                       Expanded(
+                        flex: 100,
                         child: _buildSingleReader(
                           _compareDocs[ci],
                           isCompare: true,
@@ -4905,6 +5000,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                 ),
                               ),
 
+                              // Search hit highlight boxes on active PDF page
+                              if (_searchQuery.trim().length >= 2)
+                                for (final line
+                                    in (doc.pageTextLines[page] ?? const []))
+                                  if (line.text.toLowerCase().contains(
+                                        _searchQuery.trim().toLowerCase(),
+                                      ))
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: CustomPaint(
+                                          painter: _RectOverlayPainter(
+                                            Rect.fromLTWH(
+                                              line.left,
+                                              line.top,
+                                              line.width,
+                                              line.height,
+                                            ),
+                                            AppTheme.brand
+                                                .withValues(alpha: 0.25),
+                                            stroke: true,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+
                               // Highlight boxes (per-line rects when available)
                               for (final h in pageHighlights)
                                 for (final hr in h.effectiveRects)
@@ -6158,11 +6278,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             return;
           }
         }
+        var finalPts = pts;
+        if (_shapeSnapEnabled && !_wsInkCtrl.highlighter && pts.length >= 6) {
+          final snapped = recognizeShape(pts);
+          if (snapped != null) {
+            finalPts = snapped.points;
+          }
+        }
         _recordUndo();
         widget.matter.strokes.add(
           CanvasStroke(
-            points: pts,
-            pressures: data.pressures,
+            points: finalPts,
+            pressures: identical(finalPts, pts) ? data.pressures : null,
             color: _wsInkCtrl.color.toARGB32(),
             width: _wsInkCtrl.width,
             highlighter: _wsInkCtrl.highlighter,
