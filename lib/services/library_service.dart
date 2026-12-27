@@ -668,7 +668,7 @@ class LibraryService extends ChangeNotifier {
   void _scheduleSave() {
     _dirty = true;
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 220), () {
+    _saveTimer = Timer(const Duration(milliseconds: 650), () {
       unawaited(_flush());
     });
   }

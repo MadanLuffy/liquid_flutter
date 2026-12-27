@@ -21,6 +21,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_modals.dart';
 import '../widgets/app_widgets.dart';
 import '../widgets/brand_mark.dart';
+import '../widgets/ink_painting.dart';
 import '../widgets/workspace/case_intel_drawer.dart';
 import '../widgets/workspace/counsel_chat.dart';
 import '../widgets/workspace/export_modals.dart';
@@ -82,7 +83,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   Color _pdfInkColor = const Color(0xFFDC2626);
   final double _pdfInkWidth = 2.6;
   bool _stylusDrawingActive = false;
-  bool _wsStylusDrawing = false;
+  final _docScrollLock = ValueNotifier<bool>(false);
+  int? _docActivePointer;
+  PointerDeviceKind? _docActivePointerKind;
+  int _docLastStylusUpMs = 0;
+  bool _docEraseDirty = false;
+  int? _wsActivePointer;
+  PointerDeviceKind? _wsActivePointerKind;
+  int _wsLastStylusUpMs = 0;
+  bool _wsEraseDirty = false;
   bool _viewportChecked = false;
   bool _squeeze = false;
   final int _squeezeContext = 1;
@@ -101,14 +110,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   // Active marquee / lasso / PDF ink state
   int? _marqueePage;
-  Offset? _marqueeStartNorm;
-  Offset? _marqueeEndNorm;
   int? _lassoPage;
-  List<Offset> _lassoPointsNorm = [];
   int? _pdfDrawingPage;
-  List<Offset> _pdfLivePoints = [];
-  bool _pdfLiveHighlighter = false;
-  Color _pdfLiveColor = const Color(0xFFDC2626);
+  String? _pdfDrawingDocId;
+  final _docInkCtrl = LiveInkController();
+  final _docInkCache = InkPathCache();
+  final _docInkRepaint = ValueNotifier<int>(0);
 
   // Workspace canvas state
   String _workspaceView = 'canvas'; // 'canvas' | 'timeline'
@@ -125,7 +132,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   int _cachedBadgeCount = 0;
   String? _cachedDocIntelKey;
   DocumentIntelligence? _cachedDocIntel;
-  List<Offset> _wsLivePoints = [];
+  final _wsInkCtrl = LiveInkController();
+  final _wsInkCache = InkPathCache();
+  final _wsInkRepaint = ValueNotifier<int>(0);
   Color _wsInkColor = const Color(0xFF152238);
   final double _wsInkWidth = 3.0;
   bool _wsHighlighter = false;
@@ -192,10 +201,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   void dispose() {
     _pointOutTimer?.cancel();
     _lib.removeListener(_onLibChanged);
+    unawaited(_lib.flushNow());
     _searchCtrl.dispose();
     _topBarScroll.dispose();
     _titleCtrl.dispose();
     _docScrollCtrl.dispose();
+    _docScrollLock.dispose();
+    _docInkCtrl.dispose();
+    _wsInkCtrl.dispose();
+    _docInkRepaint.dispose();
+    _wsInkRepaint.dispose();
     super.dispose();
   }
 
@@ -2836,29 +2851,33 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             },
             child: Scrollbar(
               controller: isCompare ? null : _docScrollCtrl,
-              child: ListView.builder(
-              controller: isCompare ? null : _docScrollCtrl,
-              physics:
-                  ((_docTool == 'select' || _docTool == 'hand') &&
-                      !_stylusDrawingActive)
-                  ? const AlwaysScrollableScrollPhysics()
-                  : const NeverScrollableScrollPhysics(),
-              padding: EdgeInsets.fromLTRB(
-                MediaQuery.sizeOf(context).width < 600 ? 48 : 56,
-                14,
-                MediaQuery.sizeOf(context).width < 600 ? 10 : 18,
-                90,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _docScrollLock,
+                builder: (ctx, scrollLocked, _) => ListView.builder(
+                  controller: isCompare ? null : _docScrollCtrl,
+                  physics:
+                      ((_docTool == 'select' || _docTool == 'hand') &&
+                          !_stylusDrawingActive &&
+                          !scrollLocked)
+                      ? const AlwaysScrollableScrollPhysics()
+                      : const NeverScrollableScrollPhysics(),
+                  padding: EdgeInsets.fromLTRB(
+                    MediaQuery.sizeOf(context).width < 600 ? 48 : 56,
+                    14,
+                    MediaQuery.sizeOf(context).width < 600 ? 10 : 18,
+                    90,
+                  ),
+                  itemCount: items.length,
+                  itemBuilder: (ctx, idx) {
+                    final item = items[idx];
+                    if (item.squeezedPages != null) {
+                      return _buildSqueezedBand(doc, item.squeezedPages!);
+                    }
+                    return _buildPageCard(doc, item.page!, isCompare: isCompare);
+                  },
+                ),
               ),
-              itemCount: items.length,
-              itemBuilder: (ctx, idx) {
-                final item = items[idx];
-                if (item.squeezedPages != null) {
-                  return _buildSqueezedBand(doc, item.squeezedPages!);
-                }
-                return _buildPageCard(doc, item.page!, isCompare: isCompare);
-              },
             ),
-          ),
           ),
         ),
       ],
@@ -3013,7 +3032,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         endDist < 0.14;
   }
 
-  void _eraseDocInkAt(MatterDoc doc, int page, Offset norm) {
+  bool _eraseDocInkAt(
+    MatterDoc doc,
+    int page,
+    Offset norm, {
+    bool persist = true,
+    bool notify = true,
+  }) {
     final before = widget.matter.strokes.length;
     widget.matter.strokes.removeWhere(
       (s) =>
@@ -3021,10 +3046,365 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           s.page == page &&
           s.points.any((pt) => (pt - norm).distance < 0.045),
     );
-    if (widget.matter.strokes.length != before) {
-      _lib.saveMatter(widget.matter);
-      setState(() {});
+    final removed = widget.matter.strokes.length != before;
+    if (removed) {
+      if (persist) _lib.saveMatter(widget.matter);
+      if (notify) {
+        setState(() {});
+      } else {
+        _docInkRepaint.value++;
+      }
     }
+    return removed;
+  }
+
+  // -------------------------------------------------------------------------
+  // Document page pointer handling (raw pointer events for low-latency ink)
+  // -------------------------------------------------------------------------
+
+  bool _isStylus(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.stylus ||
+      kind == PointerDeviceKind.invertedStylus;
+
+  void _docPointerDown(
+    PointerDownEvent e,
+    MatterDoc doc,
+    int page,
+    String bodyKeyStr,
+    double w,
+    bool interactiveOverlay,
+    bool hasPdf,
+  ) {
+    final isStylus = _isStylus(e.kind);
+    if (!isStylus) {
+      if (_docActivePointer != null) return;
+      final isDrawTool =
+          _docTool == 'draw' || _docTool == 'highlight' || _docTool == 'erase';
+      if (isDrawTool && nowMs() - _docLastStylusUpMs < 600) return;
+    } else if (_docActivePointer != null &&
+        _docActivePointerKind != null &&
+        !_isStylus(_docActivePointerKind!)) {
+      // Apple Pencil always preempts an accidental palm/touch pointer.
+      _docInkCtrl.clearAll();
+      _docEraseDirty = false;
+      _docActivePointer = null;
+      _docActivePointerKind = null;
+    } else if (_docActivePointer != null) {
+      return;
+    }
+
+    final norm = _normForPage(bodyKeyStr, e.localPosition, w);
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      _docActivePointer = e.pointer;
+      _docActivePointerKind = e.kind;
+      _docEraseDirty = false;
+      _stylusDrawingActive = true;
+      _docScrollLock.value = true;
+      _recordUndo();
+      final removed = _eraseDocInkAt(
+        doc,
+        page,
+        norm,
+        persist: false,
+        notify: false,
+      );
+      _docEraseDirty = removed;
+      return;
+    }
+    if (e.kind == PointerDeviceKind.stylus &&
+        _stylusAutoDraw &&
+        (_docTool == 'select' || _docTool == 'hand')) {
+      _docActivePointer = e.pointer;
+      _docActivePointerKind = e.kind;
+      final hl = _pdfInkHighlighter;
+      _stylusDrawingActive = true;
+      _docScrollLock.value = true;
+      _activePage = page;
+      _pdfDrawingPage = page;
+      _pdfDrawingDocId = doc.id;
+      _docInkCtrl.beginStroke(
+        norm,
+        color: _pdfInkColor,
+        width: hl ? 12.0 : _pdfInkWidth,
+        highlighter: hl,
+        docId: doc.id,
+        page: page,
+      );
+      return;
+    }
+    if (!interactiveOverlay) return;
+
+    if (_docTool == 'clip' ||
+        (_docTool == 'select' && hasPdf && !_docTextLayerMode)) {
+      _docActivePointer = e.pointer;
+      _docActivePointerKind = e.kind;
+      _activePage = page;
+      _marqueePage = page;
+      _docInkCtrl.beginMarquee(norm, docId: doc.id, page: page);
+      return;
+    }
+    if (_docTool == 'lasso') {
+      _docActivePointer = e.pointer;
+      _docActivePointerKind = e.kind;
+      _activePage = page;
+      _lassoPage = page;
+      _docInkCtrl.beginLasso(norm, docId: doc.id, page: page);
+      return;
+    }
+    if (_docTool == 'draw' || _docTool == 'highlight') {
+      _docActivePointer = e.pointer;
+      _docActivePointerKind = e.kind;
+      final hl = _docTool == 'highlight' || _pdfInkHighlighter;
+      _activePage = page;
+      _pdfDrawingPage = page;
+      _pdfDrawingDocId = doc.id;
+      _docInkCtrl.beginStroke(
+        norm,
+        color: _docTool == 'highlight' ? Color(_selectionColor) : _pdfInkColor,
+        width: hl ? 13.0 : _pdfInkWidth,
+        highlighter: hl,
+        docId: doc.id,
+        page: page,
+      );
+      return;
+    }
+    if (_docTool == 'erase') {
+      _docActivePointer = e.pointer;
+      _docActivePointerKind = e.kind;
+      _docEraseDirty = false;
+      _activePage = page;
+      _recordUndo();
+      final removed = _eraseDocInkAt(
+        doc,
+        page,
+        norm,
+        persist: false,
+        notify: false,
+      );
+      _docEraseDirty = removed;
+    }
+  }
+
+  void _docPointerMove(
+    PointerMoveEvent e,
+    MatterDoc doc,
+    int page,
+    String bodyKeyStr,
+    double w,
+    bool interactiveOverlay,
+  ) {
+    if (_docActivePointer != e.pointer) return;
+    final norm = _normForPage(bodyKeyStr, e.localPosition, w);
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      if (_eraseDocInkAt(doc, page, norm, persist: false, notify: false)) {
+        _docEraseDirty = true;
+      }
+      return;
+    }
+    if (_stylusDrawingActive && e.kind == PointerDeviceKind.stylus) {
+      if (_pdfDrawingPage == page && _pdfDrawingDocId == doc.id) {
+        _docInkCtrl.addPoint(norm, minDistance: 0.0005);
+      }
+      return;
+    }
+    if (_marqueePage == page && _docInkCtrl.marqueeStart != null) {
+      _docInkCtrl.updateMarquee(norm);
+      return;
+    }
+    if (_lassoPage == page && _docInkCtrl.lassoPoints.isNotEmpty) {
+      _docInkCtrl.addLassoPoint(norm, minDistance: 0.0008);
+      return;
+    }
+    if (_pdfDrawingPage == page &&
+        _pdfDrawingDocId == doc.id &&
+        _docInkCtrl.isDrawing) {
+      _docInkCtrl.addPoint(norm, minDistance: 0.0005);
+      return;
+    }
+    if (interactiveOverlay && _docTool == 'erase') {
+      if (_eraseDocInkAt(doc, page, norm, persist: false, notify: false)) {
+        _docEraseDirty = true;
+      }
+    }
+  }
+
+  void _docPointerUp(PointerUpEvent e, MatterDoc doc, int page) {
+    if (_docActivePointer != e.pointer) return;
+    if (_isStylus(e.kind)) _docLastStylusUpMs = nowMs();
+    _docActivePointer = null;
+    _docActivePointerKind = null;
+
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      if (_docEraseDirty) {
+        _docInkRepaint.value++;
+        _lib.saveMatter(widget.matter, notify: false);
+        _docEraseDirty = false;
+      }
+      _stylusDrawingActive = false;
+      _docScrollLock.value = false;
+      return;
+    }
+
+    if (_stylusDrawingActive && e.kind == PointerDeviceKind.stylus) {
+      final pts = _docInkCtrl.takeStroke();
+      _TextSel? sel;
+      CanvasStroke? committed;
+      if (_pdfDrawingPage == page &&
+          _pdfDrawingDocId == doc.id &&
+          pts.isNotEmpty) {
+        if (pts.length >= 6 && _isClosedLoop(pts)) {
+          var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
+          for (final p in pts) {
+            if (p.dx < minX) minX = p.dx;
+            if (p.dx > maxX) maxX = p.dx;
+            if (p.dy < minY) minY = p.dy;
+            if (p.dy > maxY) maxY = p.dy;
+          }
+          final r = Rect.fromLTRB(minX, minY, maxX, maxY);
+          sel = _TextSel(
+            docId: doc.id,
+            page: page,
+            text: _pickTextForNormRect(doc, page, r),
+            rectNorm: [r.left, r.top, r.width, r.height],
+          );
+        } else {
+          _recordUndo();
+          committed = CanvasStroke(
+            points: pts,
+            color: _docInkCtrl.color.toARGB32(),
+            width: _docInkCtrl.width,
+            highlighter: _docInkCtrl.highlighter,
+            docId: doc.id,
+            page: page,
+          );
+        }
+      }
+      if (_pdfDrawingDocId == doc.id) {
+        _pdfDrawingPage = null;
+        _pdfDrawingDocId = null;
+      }
+      _stylusDrawingActive = false;
+      _docScrollLock.value = false;
+      if (committed != null) {
+        widget.matter.strokes.add(committed);
+        _docInkRepaint.value++;
+        _lib.saveMatter(widget.matter, notify: false);
+      }
+      if (sel != null) {
+        setState(() => _pendingSelection = sel);
+      }
+      return;
+    }
+
+    if (_marqueePage == page) {
+      final start = _docInkCtrl.marqueeStart;
+      final end = _docInkCtrl.marqueeEnd;
+      _docInkCtrl.clearMarquee();
+      _TextSel? sel;
+      if (start != null && end != null) {
+        final r = Rect.fromPoints(start, end);
+        if (r.width > 0.025 && r.height > 0.012) {
+          sel = _TextSel(
+            docId: doc.id,
+            page: page,
+            text: _pickTextForNormRect(doc, page, r),
+            rectNorm: [r.left, r.top, r.width, r.height],
+          );
+        }
+      }
+      _marqueePage = null;
+      if (sel != null) {
+        setState(() => _pendingSelection = sel);
+      }
+      return;
+    }
+
+    if (_lassoPage == page) {
+      final pts = _docInkCtrl.takeLasso();
+      _TextSel? sel;
+      if (pts.length >= 4) {
+        var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
+        for (final p in pts) {
+          if (p.dx < minX) minX = p.dx;
+          if (p.dx > maxX) maxX = p.dx;
+          if (p.dy < minY) minY = p.dy;
+          if (p.dy > maxY) maxY = p.dy;
+        }
+        final r = Rect.fromLTRB(minX, minY, maxX, maxY);
+        if (r.width > 0.025 || r.height > 0.015) {
+          final padded = Rect.fromLTRB(
+            (r.left - 0.005).clamp(0.0, 1.0),
+            (r.top - 0.005).clamp(0.0, 1.0),
+            (r.right + 0.005).clamp(0.0, 1.0),
+            (r.bottom + 0.005).clamp(0.0, 1.0),
+          );
+          sel = _TextSel(
+            docId: doc.id,
+            page: page,
+            text: _pickTextForNormRect(doc, page, padded),
+            rectNorm: [
+              padded.left,
+              padded.top,
+              padded.width,
+              padded.height,
+            ],
+          );
+        }
+      }
+      _lassoPage = null;
+      if (sel != null) {
+        setState(() => _pendingSelection = sel);
+      }
+      return;
+    }
+
+    if (_pdfDrawingPage == page && _pdfDrawingDocId == doc.id) {
+      final pts = _docInkCtrl.takeStroke();
+      _pdfDrawingPage = null;
+      _pdfDrawingDocId = null;
+      if (pts.isNotEmpty) {
+        _recordUndo();
+        widget.matter.strokes.add(
+          CanvasStroke(
+            points: pts,
+            color: _docInkCtrl.color.toARGB32(),
+            width: _docInkCtrl.width,
+            highlighter: _docInkCtrl.highlighter,
+            docId: doc.id,
+            page: page,
+          ),
+        );
+        _docInkRepaint.value++;
+        _lib.saveMatter(widget.matter, notify: false);
+      }
+      return;
+    }
+
+    if (_docEraseDirty) {
+      _docInkRepaint.value++;
+      _lib.saveMatter(widget.matter, notify: false);
+      _docEraseDirty = false;
+    }
+  }
+
+  void _docPointerCancel(PointerCancelEvent e, MatterDoc doc, int page) {
+    if (_docActivePointer != e.pointer) return;
+    if (_isStylus(e.kind)) _docLastStylusUpMs = nowMs();
+    _docActivePointer = null;
+    _docActivePointerKind = null;
+    if (_docEraseDirty) {
+      _lib.saveMatter(widget.matter, notify: false);
+      _docEraseDirty = false;
+    }
+    _docInkCtrl.clearAll();
+    if (_marqueePage == page) _marqueePage = null;
+    if (_lassoPage == page) _lassoPage = null;
+    if (_pdfDrawingDocId == doc.id) {
+      _pdfDrawingPage = null;
+      _pdfDrawingDocId = null;
+    }
+    _stylusDrawingActive = false;
+    _docScrollLock.value = false;
   }
 
   Widget _buildPageCard(MatterDoc doc, int page, {required bool isCompare}) {
@@ -3048,9 +3428,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         .toList();
     final pageExcerpts = widget.matter.excerpts
         .where((e) => e.docId == doc.id && e.page == page)
-        .toList();
-    final pageStrokes = widget.matter.strokes
-        .where((s) => s.docId == doc.id && s.page == page)
         .toList();
 
     final maxPageW = math.max(220.0, MediaQuery.sizeOf(context).width - 68);
@@ -3216,295 +3593,33 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               !_docTextLayerMode);
 
                       return Listener(
-                        onPointerDown: (e) {
-                          if (e.kind == PointerDeviceKind.invertedStylus) {
-                            setState(() => _stylusDrawingActive = true);
-                            _recordUndo();
-                            _eraseDocInkAt(
-                              doc,
-                              page,
-                              _normForPage(bodyKeyStr, e.localPosition, w),
-                            );
-                            return;
-                          }
-                          if (e.kind == PointerDeviceKind.stylus &&
-                              _stylusAutoDraw &&
-                              (_docTool == 'select' || _docTool == 'hand')) {
-                            final norm = _normForPage(
-                              bodyKeyStr,
-                              e.localPosition,
-                              w,
-                            );
-                            setState(() {
-                              _stylusDrawingActive = true;
-                              _activePage = page;
-                              _pdfDrawingPage = page;
-                              _pdfLivePoints = [norm];
-                              _pdfLiveHighlighter = _pdfInkHighlighter;
-                              _pdfLiveColor = _pdfInkColor;
-                            });
-                          }
-                        },
-                        onPointerMove: (e) {
-                          if (e.kind == PointerDeviceKind.invertedStylus) {
-                            _eraseDocInkAt(
-                              doc,
-                              page,
-                              _normForPage(bodyKeyStr, e.localPosition, w),
-                            );
-                            return;
-                          }
-                          if (_stylusDrawingActive &&
-                              e.kind == PointerDeviceKind.stylus &&
-                              _pdfDrawingPage == page) {
-                            setState(
-                              () => _pdfLivePoints.add(
-                                _normForPage(bodyKeyStr, e.localPosition, w),
-                              ),
-                            );
-                          }
-                        },
-                        onPointerUp: (e) {
-                          if (_stylusDrawingActive &&
-                              e.kind == PointerDeviceKind.stylus) {
-                            if (_pdfDrawingPage == page &&
-                                _pdfLivePoints.length >= 2) {
-                              if (_isClosedLoop(_pdfLivePoints)) {
-                                // Apple Pencil closed circle -> auto-select enclosed content + offer SelectionToolbar!
-                                var minX = 1.0,
-                                    maxX = 0.0,
-                                    minY = 1.0,
-                                    maxY = 0.0;
-                                for (final p in _pdfLivePoints) {
-                                  if (p.dx < minX) minX = p.dx;
-                                  if (p.dx > maxX) maxX = p.dx;
-                                  if (p.dy < minY) minY = p.dy;
-                                  if (p.dy > maxY) maxY = p.dy;
-                                }
-                                final r = Rect.fromLTRB(minX, minY, maxX, maxY);
-                                setState(() {
-                                  _pendingSelection = _TextSel(
-                                    docId: doc.id,
-                                    page: page,
-                                    text: _pickTextForNormRect(doc, page, r),
-                                    rectNorm: [
-                                      r.left,
-                                      r.top,
-                                      r.width,
-                                      r.height,
-                                    ],
-                                  );
-                                  _pdfDrawingPage = null;
-                                  _pdfLivePoints = [];
-                                });
-                              } else {
-                                _recordUndo();
-                                widget.matter.strokes.add(
-                                  CanvasStroke(
-                                    points: [..._pdfLivePoints],
-                                    color: _pdfLiveColor.toARGB32(),
-                                    width: _pdfLiveHighlighter
-                                        ? 12.0
-                                        : _pdfInkWidth,
-                                    highlighter: _pdfLiveHighlighter,
-                                    docId: doc.id,
-                                    page: page,
-                                  ),
-                                );
-                                _lib.saveMatter(widget.matter);
-                                setState(() {
-                                  _pdfDrawingPage = null;
-                                  _pdfLivePoints = [];
-                                });
-                              }
-                            }
-                            setState(() => _stylusDrawingActive = false);
-                          }
-                        },
-                        onPointerCancel: (_) =>
-                            setState(() => _stylusDrawingActive = false),
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (e) => _docPointerDown(
+                          e,
+                          doc,
+                          page,
+                          bodyKeyStr,
+                          w,
+                          interactiveOverlay,
+                          hasPdf,
+                        ),
+                        onPointerMove: (e) => _docPointerMove(
+                          e,
+                          doc,
+                          page,
+                          bodyKeyStr,
+                          w,
+                          interactiveOverlay,
+                        ),
+                        onPointerUp: (e) => _docPointerUp(e, doc, page),
+                        onPointerCancel: (e) =>
+                            _docPointerCancel(e, doc, page),
                         child: GestureDetector(
                           key: bodyKey,
                           behavior: interactiveOverlay
                               ? HitTestBehavior.opaque
                               : HitTestBehavior.translucent,
                           onTap: () => setState(() => _activePage = page),
-                          onPanStart: interactiveOverlay
-                              ? (d) {
-                                  if (_stylusDrawingActive) return;
-                                  final norm = _normForPage(
-                                    bodyKeyStr,
-                                    d.localPosition,
-                                    w,
-                                  );
-                                  setState(() {
-                                    _activePage = page;
-                                    if (_docTool == 'clip' ||
-                                        (_docTool == 'select' &&
-                                            hasPdf &&
-                                            !_docTextLayerMode)) {
-                                      _marqueePage = page;
-                                      _marqueeStartNorm = norm;
-                                      _marqueeEndNorm = norm;
-                                    } else if (_docTool == 'lasso') {
-                                      _lassoPage = page;
-                                      _lassoPointsNorm = [norm];
-                                    } else if (_docTool == 'draw' ||
-                                        _docTool == 'highlight') {
-                                      _pdfDrawingPage = page;
-                                      _pdfLivePoints = [norm];
-                                      _pdfLiveHighlighter =
-                                          _docTool == 'highlight' ||
-                                          _pdfInkHighlighter;
-                                      _pdfLiveColor = _docTool == 'highlight'
-                                          ? Color(_selectionColor)
-                                          : _pdfInkColor;
-                                    } else if (_docTool == 'erase') {
-                                      _recordUndo();
-                                      _eraseDocInkAt(doc, page, norm);
-                                    }
-                                  });
-                                }
-                              : null,
-                          onPanUpdate: interactiveOverlay
-                              ? (d) {
-                                  if (_stylusDrawingActive) return;
-                                  final norm = _normForPage(
-                                    bodyKeyStr,
-                                    d.localPosition,
-                                    w,
-                                  );
-                                  setState(() {
-                                    if ((_docTool == 'clip' ||
-                                            (_docTool == 'select' &&
-                                                hasPdf &&
-                                                !_docTextLayerMode)) &&
-                                        _marqueePage == page) {
-                                      _marqueeEndNorm = norm;
-                                    } else if (_docTool == 'lasso' &&
-                                        _lassoPage == page) {
-                                      _lassoPointsNorm.add(norm);
-                                    } else if ((_docTool == 'draw' ||
-                                            _docTool == 'highlight') &&
-                                        _pdfDrawingPage == page) {
-                                      _pdfLivePoints.add(norm);
-                                    } else if (_docTool == 'erase') {
-                                      _eraseDocInkAt(doc, page, norm);
-                                    }
-                                  });
-                                }
-                              : null,
-                          onPanEnd: interactiveOverlay
-                              ? (_) {
-                                  if (_stylusDrawingActive) return;
-                                  if ((_docTool == 'clip' ||
-                                          (_docTool == 'select' &&
-                                              hasPdf &&
-                                              !_docTextLayerMode)) &&
-                                      _marqueePage == page &&
-                                      _marqueeStartNorm != null &&
-                                      _marqueeEndNorm != null) {
-                                    final r = Rect.fromPoints(
-                                      _marqueeStartNorm!,
-                                      _marqueeEndNorm!,
-                                    );
-                                    if (r.width > 0.025 && r.height > 0.012) {
-                                      setState(() {
-                                        _pendingSelection = _TextSel(
-                                          docId: doc.id,
-                                          page: page,
-                                          text: _pickTextForNormRect(
-                                            doc,
-                                            page,
-                                            r,
-                                          ),
-                                          rectNorm: [
-                                            r.left,
-                                            r.top,
-                                            r.width,
-                                            r.height,
-                                          ],
-                                        );
-                                      });
-                                    }
-                                    setState(() {
-                                      _marqueePage = null;
-                                      _marqueeStartNorm = null;
-                                      _marqueeEndNorm = null;
-                                    });
-                                  } else if (_docTool == 'lasso' &&
-                                      _lassoPage == page &&
-                                      _lassoPointsNorm.length >= 4) {
-                                    var minX = 1.0,
-                                        maxX = 0.0,
-                                        minY = 1.0,
-                                        maxY = 0.0;
-                                    for (final p in _lassoPointsNorm) {
-                                      if (p.dx < minX) minX = p.dx;
-                                      if (p.dx > maxX) maxX = p.dx;
-                                      if (p.dy < minY) minY = p.dy;
-                                      if (p.dy > maxY) maxY = p.dy;
-                                    }
-                                    final r = Rect.fromLTRB(
-                                      minX,
-                                      minY,
-                                      maxX,
-                                      maxY,
-                                    );
-                                    if (r.width > 0.025 || r.height > 0.015) {
-                                      final padded = Rect.fromLTRB(
-                                        (r.left - 0.005).clamp(0.0, 1.0),
-                                        (r.top - 0.005).clamp(0.0, 1.0),
-                                        (r.right + 0.005).clamp(0.0, 1.0),
-                                        (r.bottom + 0.005).clamp(0.0, 1.0),
-                                      );
-                                      setState(() {
-                                        _pendingSelection = _TextSel(
-                                          docId: doc.id,
-                                          page: page,
-                                          text: _pickTextForNormRect(
-                                            doc,
-                                            page,
-                                            padded,
-                                          ),
-                                          rectNorm: [
-                                            padded.left,
-                                            padded.top,
-                                            padded.width,
-                                            padded.height,
-                                          ],
-                                        );
-                                      });
-                                    }
-                                    setState(() {
-                                      _lassoPage = null;
-                                      _lassoPointsNorm = [];
-                                    });
-                                  } else if ((_docTool == 'draw' ||
-                                          _docTool == 'highlight') &&
-                                      _pdfDrawingPage == page &&
-                                      _pdfLivePoints.length >= 2) {
-                                    _recordUndo();
-                                    widget.matter.strokes.add(
-                                      CanvasStroke(
-                                        points: [..._pdfLivePoints],
-                                        color: _pdfLiveColor.toARGB32(),
-                                        width: _pdfLiveHighlighter
-                                            ? 13.0
-                                            : _pdfInkWidth,
-                                        highlighter: _pdfLiveHighlighter,
-                                        docId: doc.id,
-                                        page: page,
-                                      ),
-                                    );
-                                    _lib.saveMatter(widget.matter);
-                                    setState(() {
-                                      _pdfDrawingPage = null;
-                                      _pdfLivePoints = [];
-                                    });
-                                  }
-                                }
-                              : null,
                           child: Stack(
                             children: [
                               // Underlying PDF raster OR text layer (non-interactive whenever Draw/Lasso/Clip/Erase/Hand is active so SelectableText never steals ink strokes)
@@ -3792,57 +3907,39 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                     ),
                                   ),
 
-                              // Active clip / drag selection marquee
-                              if (_marqueePage == page &&
-                                  _marqueeStartNorm != null &&
-                                  _marqueeEndNorm != null)
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: CustomPaint(
-                                      painter: _RectOverlayPainter(
-                                        Rect.fromPoints(
-                                          _marqueeStartNorm!,
-                                          _marqueeEndNorm!,
-                                        ),
-                                        AppTheme.brand,
-                                        stroke: true,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-
-                              // Active Lasso / Circle loop
-                              if (_lassoPage == page &&
-                                  _lassoPointsNorm.length >= 2)
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: CustomPaint(
-                                      painter: _LassoPainter(_lassoPointsNorm),
-                                    ),
-                                  ),
-                                ),
-
-                              // Normalized ink strokes on PDF page
-                              if (pageStrokes.isNotEmpty ||
-                                  (_pdfDrawingPage == page &&
-                                      _pdfLivePoints.isNotEmpty))
-                                Positioned.fill(
-                                  child: IgnorePointer(
+                              // Committed normalized ink strokes on PDF page
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: RepaintBoundary(
                                     child: CustomPaint(
                                       painter: _NormStrokePainter(
-                                        strokes: pageStrokes,
-                                        livePoints: _pdfDrawingPage == page
-                                            ? _pdfLivePoints
-                                            : const [],
-                                        liveColor: _pdfLiveColor,
-                                        liveWidth: _pdfLiveHighlighter
-                                            ? 13.0
-                                            : _pdfInkWidth,
-                                        liveHighlighter: _pdfLiveHighlighter,
+                                        allStrokes: widget.matter.strokes,
+                                        docId: doc.id,
+                                        page: page,
+                                        cache: _docInkCache,
+                                        repaint: _docInkRepaint,
                                       ),
                                     ),
                                   ),
                                 ),
+                              ),
+
+                              // Live ink / lasso / marquee (always mounted; repaints via controller, zero setState on pen down)
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: RepaintBoundary(
+                                    child: CustomPaint(
+                                      painter: LiveInkPainter(
+                                        controller: _docInkCtrl,
+                                        normalized: true,
+                                        squareHighlighterCap: true,
+                                        targetDocId: doc.id,
+                                        targetPage: page,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -4477,6 +4574,151 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Workspace canvas pointer handling (raw pointer events for low-latency ink)
+  // -------------------------------------------------------------------------
+
+  bool _wsEraseAt(String ws, Offset pt, {double radius = 18}) {
+    final before = widget.matter.strokes.length;
+    widget.matter.strokes.removeWhere(
+      (s) =>
+          s.docId == null &&
+          s.workspaceId == ws &&
+          s.points.any((p) => (p - pt).distance < radius),
+    );
+    final removed = widget.matter.strokes.length != before;
+    if (removed) _wsInkRepaint.value++;
+    return removed;
+  }
+
+  Offset _wsWorldPoint(Offset local) => (local - _wsPan) / _wsZoom;
+
+  void _wsPointerDown(PointerDownEvent e, String ws) {
+    final isStylus = _isStylus(e.kind);
+    if (!isStylus) {
+      if (_wsActivePointer != null) return;
+      final isDrawTool = _wsTool == 'draw' || _wsTool == 'erase';
+      if (isDrawTool && nowMs() - _wsLastStylusUpMs < 600) return;
+    } else if (_wsActivePointer != null &&
+        _wsActivePointerKind != null &&
+        !_isStylus(_wsActivePointerKind!)) {
+      // Apple Pencil always preempts an accidental palm/touch pointer.
+      _wsInkCtrl.clearAll();
+      _wsEraseDirty = false;
+      _wsActivePointer = null;
+      _wsActivePointerKind = null;
+    } else if (_wsActivePointer != null) {
+      return;
+    }
+
+    final pt = _wsWorldPoint(e.localPosition);
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      _wsActivePointer = e.pointer;
+      _wsActivePointerKind = e.kind;
+      _wsEraseDirty = false;
+      _recordUndo();
+      if (_wsEraseAt(ws, pt, radius: 20)) _wsEraseDirty = true;
+      return;
+    }
+    if (e.kind == PointerDeviceKind.stylus &&
+        _stylusAutoDraw &&
+        _wsTool == 'move') {
+      _wsActivePointer = e.pointer;
+      _wsActivePointerKind = e.kind;
+      _wsInkCtrl.beginStroke(
+        pt,
+        color: _wsInkColor,
+        width: _wsHighlighter ? _wsInkWidth * 3.2 : _wsInkWidth,
+        highlighter: _wsHighlighter,
+      );
+      return;
+    }
+    if (_wsTool == 'draw') {
+      _wsActivePointer = e.pointer;
+      _wsActivePointerKind = e.kind;
+      _wsInkCtrl.beginStroke(
+        pt,
+        color: _wsInkColor,
+        width: _wsHighlighter ? _wsInkWidth * 3.2 : _wsInkWidth,
+        highlighter: _wsHighlighter,
+      );
+      return;
+    }
+    if (_wsTool == 'erase') {
+      _wsActivePointer = e.pointer;
+      _wsActivePointerKind = e.kind;
+      _wsEraseDirty = false;
+      _recordUndo();
+      if (_wsEraseAt(ws, pt)) _wsEraseDirty = true;
+    }
+  }
+
+  void _wsPointerMove(PointerMoveEvent e, String ws) {
+    if (_wsActivePointer != e.pointer) return;
+    final pt = _wsWorldPoint(e.localPosition);
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      if (_wsEraseAt(ws, pt, radius: 20)) _wsEraseDirty = true;
+      return;
+    }
+    if (_wsInkCtrl.isDrawing) {
+      _wsInkCtrl.addPoint(pt, minDistance: 1.2);
+      return;
+    }
+    if (_wsTool == 'erase') {
+      if (_wsEraseAt(ws, pt)) _wsEraseDirty = true;
+    }
+  }
+
+  void _wsPointerUp(PointerUpEvent e, String ws) {
+    if (_wsActivePointer != e.pointer) return;
+    if (_isStylus(e.kind)) _wsLastStylusUpMs = nowMs();
+    _wsActivePointer = null;
+    _wsActivePointerKind = null;
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      if (_wsEraseDirty) {
+        _wsInkRepaint.value++;
+        _lib.saveMatter(widget.matter, notify: false);
+        _wsEraseDirty = false;
+      }
+      return;
+    }
+    if (_wsInkCtrl.isDrawing) {
+      final pts = _wsInkCtrl.takeStroke();
+      if (pts.isNotEmpty) {
+        _recordUndo();
+        widget.matter.strokes.add(
+          CanvasStroke(
+            points: pts,
+            color: _wsInkCtrl.color.toARGB32(),
+            width: _wsInkCtrl.width,
+            highlighter: _wsInkCtrl.highlighter,
+            workspaceId: ws,
+          ),
+        );
+        _wsInkRepaint.value++;
+        _lib.saveMatter(widget.matter, notify: false);
+      }
+      return;
+    }
+    if (_wsEraseDirty) {
+      _wsInkRepaint.value++;
+      _lib.saveMatter(widget.matter, notify: false);
+      _wsEraseDirty = false;
+    }
+  }
+
+  void _wsPointerCancel(PointerCancelEvent e, String ws) {
+    if (_wsActivePointer != e.pointer) return;
+    if (_isStylus(e.kind)) _wsLastStylusUpMs = nowMs();
+    _wsActivePointer = null;
+    _wsActivePointerKind = null;
+    _wsInkCtrl.cancelStroke();
+    if (_wsEraseDirty) {
+      _lib.saveMatter(widget.matter, notify: false);
+      _wsEraseDirty = false;
+    }
+  }
+
   Widget _buildCanvasViewport() {
     final ws = widget.matter.activeWorkspaceId;
     bool matchesTag(String t, List<String> tags) =>
@@ -4498,9 +4740,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final links = widget.matter.links
         .where((l) => l.workspaceId == ws)
         .toList();
-    final strokes = widget.matter.strokes
-        .where((s) => s.docId == null && s.workspaceId == ws)
-        .toList();
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -4509,71 +4748,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           children: [
             // Infinite dot-grid + Stylus auto-draw + pan/draw surface
             Listener(
-              onPointerDown: (e) {
-                if (e.kind == PointerDeviceKind.invertedStylus) {
-                  final pt = (e.localPosition - _wsPan) / _wsZoom;
-                  _wsStylusDrawing = true;
-                  _recordUndo();
-                  widget.matter.strokes.removeWhere(
-                    (s) =>
-                        s.docId == null &&
-                        s.workspaceId == ws &&
-                        s.points.any((p) => (p - pt).distance < 20),
-                  );
-                  _lib.saveMatter(widget.matter);
-                  setState(() {});
-                } else if (e.kind == PointerDeviceKind.stylus &&
-                    _stylusAutoDraw &&
-                    _wsTool == 'move') {
-                  setState(() {
-                    _wsStylusDrawing = true;
-                    _wsLivePoints = [(e.localPosition - _wsPan) / _wsZoom];
-                  });
-                }
-              },
-              onPointerMove: (e) {
-                if (e.kind == PointerDeviceKind.invertedStylus) {
-                  final pt = (e.localPosition - _wsPan) / _wsZoom;
-                  widget.matter.strokes.removeWhere(
-                    (s) =>
-                        s.docId == null &&
-                        s.workspaceId == ws &&
-                        s.points.any((p) => (p - pt).distance < 20),
-                  );
-                  setState(() {});
-                } else if (_wsStylusDrawing &&
-                    e.kind == PointerDeviceKind.stylus) {
-                  setState(
-                    () =>
-                        _wsLivePoints.add((e.localPosition - _wsPan) / _wsZoom),
-                  );
-                }
-              },
-              onPointerUp: (e) {
-                if (_wsStylusDrawing && e.kind == PointerDeviceKind.stylus) {
-                  if (_wsLivePoints.length >= 2) {
-                    _recordUndo();
-                    widget.matter.strokes.add(
-                      CanvasStroke(
-                        points: [..._wsLivePoints],
-                        color: _wsInkColor.toARGB32(),
-                        width: _wsHighlighter ? _wsInkWidth * 3.2 : _wsInkWidth,
-                        highlighter: _wsHighlighter,
-                        workspaceId: ws,
-                      ),
-                    );
-                    _lib.saveMatter(widget.matter);
-                  }
-                  setState(() {
-                    _wsStylusDrawing = false;
-                    _wsLivePoints = [];
-                  });
-                }
-              },
-              onPointerCancel: (_) => setState(() {
-                _wsStylusDrawing = false;
-                _wsLivePoints = [];
-              }),
+              behavior: HitTestBehavior.opaque,
+              onPointerDown: (e) => _wsPointerDown(e, ws),
+              onPointerMove: (e) => _wsPointerMove(e, ws),
+              onPointerUp: (e) => _wsPointerUp(e, ws),
+              onPointerCancel: (e) => _wsPointerCancel(e, ws),
               onPointerSignal: (event) {
                 if (event is! PointerScrollEvent) return;
                 // Let an inner scrollable (note editor, card list) win the
@@ -4606,56 +4785,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               },
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTap: () => setState(() {
-                  _selectedCardId = null;
-                  _linkingFromId = null;
-                }),
-                onPanStart: (d) {
-                  if (_wsStylusDrawing) return;
-                  if (_wsTool == 'draw') {
-                    final pt = (d.localPosition - _wsPan) / _wsZoom;
-                    setState(() => _wsLivePoints = [pt]);
-                  } else if (_wsTool == 'erase') {
-                    final pt = (d.localPosition - _wsPan) / _wsZoom;
-                    _recordUndo();
-                    widget.matter.strokes.removeWhere(
-                      (s) =>
-                          s.docId == null &&
-                          s.workspaceId == ws &&
-                          s.points.any((p) => (p - pt).distance < 18),
-                    );
-                    _lib.saveMatter(widget.matter);
-                  }
-                },
-                onPanUpdate: (d) {
-                  if (_wsStylusDrawing) return;
-                  if (_wsTool == 'move') {
-                    setState(() => _wsPan += d.delta);
-                  } else if (_wsTool == 'draw') {
-                    setState(
-                      () => _wsLivePoints.add(
-                        (d.localPosition - _wsPan) / _wsZoom,
-                      ),
-                    );
-                  }
-                },
-                onPanEnd: (_) {
-                  if (_wsStylusDrawing) return;
-                  if (_wsTool == 'draw' && _wsLivePoints.length >= 2) {
-                    _recordUndo();
-                    widget.matter.strokes.add(
-                      CanvasStroke(
-                        points: [..._wsLivePoints],
-                        color: _wsInkColor.toARGB32(),
-                        width: _wsHighlighter ? _wsInkWidth * 3.2 : _wsInkWidth,
-                        highlighter: _wsHighlighter,
-                        workspaceId: ws,
-                      ),
-                    );
-                    _lib.saveMatter(widget.matter);
-                    setState(() => _wsLivePoints = []);
-                  }
-                },
+                onTap: _wsTool == 'move'
+                    ? () => setState(() {
+                        _selectedCardId = null;
+                        _linkingFromId = null;
+                      })
+                    : null,
+                onPanStart: _wsTool == 'move'
+                    ? (d) {
+                        if (_wsActivePointer != null || _wsInkCtrl.isActive) {
+                          return;
+                        }
+                      }
+                    : null,
+                onPanUpdate: _wsTool == 'move'
+                    ? (d) {
+                        if (_wsActivePointer != null || _wsInkCtrl.isActive) {
+                          return;
+                        }
+                        setState(() => _wsPan += d.delta);
+                      }
+                    : null,
+                onPanEnd: _wsTool == 'move' ? (_) {} : null,
                 child: ClipRect(
                   child: RepaintBoundary(
                     child: CustomPaint(
@@ -4697,25 +4848,39 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           // Sticky / Video cards
                           for (final n in notes) _buildNoteCard(n),
 
-                          // Freehand workspace ink strokes
-                          if (strokes.isNotEmpty || _wsLivePoints.isNotEmpty)
-                            Positioned.fill(
-                              child: IgnorePointer(
+                          // Committed freehand workspace ink strokes (always mounted so first stroke shows with zero setState)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: RepaintBoundary(
                                 child: CustomPaint(
                                   painter: _CanvasStrokePainter(
-                                    strokes: strokes,
-                                    livePoints: _wsLivePoints,
-                                    liveColor: _wsInkColor,
-                                    liveWidth: _wsHighlighter
-                                        ? _wsInkWidth * 3.2
-                                        : _wsInkWidth,
-                                    liveHighlighter: _wsHighlighter,
+                                    allStrokes: widget.matter.strokes,
+                                    workspaceId: ws,
+                                    pan: _wsPan,
+                                    zoom: _wsZoom,
+                                    cache: _wsInkCache,
+                                    repaint: _wsInkRepaint,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          // Live workspace ink (repaints via controller, no setState per move)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: RepaintBoundary(
+                                child: CustomPaint(
+                                  painter: LiveInkPainter(
+                                    controller: _wsInkCtrl,
+                                    worldSpace: true,
                                     pan: _wsPan,
                                     zoom: _wsZoom,
                                   ),
                                 ),
                               ),
                             ),
+                          ),
                         ],
                       ),
                     ),
@@ -4798,8 +4963,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     return Positioned(
       left: frame.x * _wsZoom + _wsPan.dx,
       top: frame.y * _wsZoom + _wsPan.dy,
-      child: GestureDetector(
+      child: IgnorePointer(
+        ignoring: _wsTool != 'move',
+        child: GestureDetector(
         onPanUpdate: (d) {
+          if (_wsInkCtrl.isActive || _wsActivePointer != null) return;
           setState(() {
             frame.x += d.delta.dx / _wsZoom;
             frame.y += d.delta.dy / _wsZoom;
@@ -4876,6 +5044,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 alignment: Alignment.bottomRight,
                 child: GestureDetector(
                   onPanUpdate: (d) {
+                    if (_wsInkCtrl.isActive || _wsActivePointer != null) {
+                      return;
+                    }
                     setState(() {
                       frame.width = (frame.width + d.delta.dx / _wsZoom).clamp(
                         240,
@@ -4896,6 +5067,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           ),
         ),
         ),
+        ),
       ),
     );
   }
@@ -4913,7 +5085,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     return Positioned(
       left: e.x * _wsZoom + _wsPan.dx,
       top: e.y * _wsZoom + _wsPan.dy,
-      child: GestureDetector(
+      child: IgnorePointer(
+        ignoring: _wsTool != 'move',
+        child: GestureDetector(
         onTap: () {
           if (_linkingFromId != null) {
             if (_linkingFromId != e.id) {
@@ -4927,6 +5101,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           }
         },
         onPanUpdate: (d) {
+          if (_wsInkCtrl.isActive || _wsActivePointer != null) return;
           setState(() {
             e.x += d.delta.dx / _wsZoom;
             e.y += d.delta.dy / _wsZoom;
@@ -5170,6 +5345,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         ),
       ),
     ),
+    ),
     );
   }
 
@@ -5182,7 +5358,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     return Positioned(
       left: n.x * _wsZoom + _wsPan.dx,
       top: n.y * _wsZoom + _wsPan.dy,
-      child: GestureDetector(
+      child: IgnorePointer(
+        ignoring: _wsTool != 'move',
+        child: GestureDetector(
         onTap: () {
           if (_linkingFromId != null) {
             if (_linkingFromId != n.id) {
@@ -5196,6 +5374,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           }
         },
         onPanUpdate: (d) {
+          if (_wsInkCtrl.isActive || _wsActivePointer != null) return;
           setState(() {
             n.x += d.delta.dx / _wsZoom;
             n.y += d.delta.dy / _wsZoom;
@@ -5330,6 +5509,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           ),
         ),
       ),
+    ),
     ),
     );
   }
@@ -5543,111 +5723,81 @@ class _RectOverlayPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _RectOverlayPainter old) => true;
+  bool shouldRepaint(covariant _RectOverlayPainter old) =>
+      old.rectNorm != rectNorm || old.color != color || old.stroke != stroke;
 }
 
 class _NormStrokePainter extends CustomPainter {
-  final List<CanvasStroke> strokes;
-  final List<Offset> livePoints;
-  final Color liveColor;
-  final double liveWidth;
-  final bool liveHighlighter;
+  final List<CanvasStroke> allStrokes;
+  final String docId;
+  final int page;
+  final InkPathCache cache;
 
   _NormStrokePainter({
-    required this.strokes,
-    required this.livePoints,
-    this.liveColor = const Color(0xFFDC2626),
-    this.liveWidth = 2.6,
-    this.liveHighlighter = false,
+    required this.allStrokes,
+    required this.docId,
+    required this.page,
+    required this.cache,
+    super.repaint,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
-    void draw(List<Offset> pts, Color c, double w, bool hl) {
-      if (pts.length < 2) return;
-      final path = Path()
-        ..moveTo(pts.first.dx * size.width, pts.first.dy * size.height);
-      for (var i = 1; i < pts.length; i++) {
-        path.lineTo(pts[i].dx * size.width, pts[i].dy * size.height);
+    final sx = size.width;
+    final sy = size.height;
+    final sizeKey = '${sx.round()}x${sy.round()}';
+    for (final s in allStrokes) {
+      if (s.docId != docId || s.page != page || s.points.isEmpty) continue;
+      final hl = s.highlighter;
+      final color = hl ? s.ink.withValues(alpha: 0.34) : s.ink;
+      if (s.points.length == 1) {
+        canvas.drawCircle(
+          Offset(s.points[0].dx * sx, s.points[0].dy * sy),
+          s.width * 0.5,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
+        continue;
       }
+      final path = cache.fetch(
+        '${s.id}_$sizeKey',
+        () => buildSmoothInkPath(s.points, scaleX: sx, scaleY: sy),
+      );
       canvas.drawPath(
         path,
         Paint()
-          ..color = hl ? c.withValues(alpha: 0.34) : c
-          ..strokeWidth = w
+          ..color = color
+          ..strokeWidth = s.width
           ..style = PaintingStyle.stroke
           ..strokeCap = hl ? StrokeCap.square : StrokeCap.round
           ..strokeJoin = StrokeJoin.round,
       );
     }
-
-    for (final s in strokes) {
-      draw(s.points, s.ink, s.width, s.highlighter);
-    }
-    draw(livePoints, liveColor, liveWidth, liveHighlighter);
   }
 
   @override
-  bool shouldRepaint(covariant _NormStrokePainter old) => true;
-}
-
-class _LassoPainter extends CustomPainter {
-  final List<Offset> pointsNorm;
-
-  _LassoPainter(this.pointsNorm);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (pointsNorm.length < 2) return;
-    final path = Path()
-      ..moveTo(
-        pointsNorm.first.dx * size.width,
-        pointsNorm.first.dy * size.height,
-      );
-    for (var i = 1; i < pointsNorm.length; i++) {
-      path.lineTo(
-        pointsNorm[i].dx * size.width,
-        pointsNorm[i].dy * size.height,
-      );
-    }
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = AppTheme.brand.withValues(alpha: 0.14)
-        ..style = PaintingStyle.fill,
-    );
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = AppTheme.brand
-        ..strokeWidth = 2.2
-        ..style = PaintingStyle.stroke
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _LassoPainter old) => true;
+  bool shouldRepaint(covariant _NormStrokePainter old) =>
+      old.cache != cache ||
+      old.docId != docId ||
+      old.page != page ||
+      !sameInkStrokes(old.allStrokes, allStrokes);
 }
 
 class _CanvasStrokePainter extends CustomPainter {
-  final List<CanvasStroke> strokes;
-  final List<Offset> livePoints;
-  final Color liveColor;
-  final double liveWidth;
-  final bool liveHighlighter;
+  final List<CanvasStroke> allStrokes;
+  final String workspaceId;
   final Offset pan;
   final double zoom;
+  final InkPathCache cache;
 
   _CanvasStrokePainter({
-    required this.strokes,
-    required this.livePoints,
-    required this.liveColor,
-    required this.liveWidth,
-    required this.liveHighlighter,
+    required this.allStrokes,
+    required this.workspaceId,
+    required this.cache,
     this.pan = Offset.zero,
     this.zoom = 1.0,
+    super.repaint,
   });
 
   @override
@@ -5655,40 +5805,43 @@ class _CanvasStrokePainter extends CustomPainter {
     canvas.save();
     canvas.translate(pan.dx, pan.dy);
     canvas.scale(zoom);
-    void draw(List<Offset> pts, Color c, double w, bool hl) {
-      if (pts.length < 2) return;
-      final path = Path()..moveTo(pts.first.dx, pts.first.dy);
-      for (var i = 1; i < pts.length; i++) {
-        path.lineTo(pts[i].dx, pts[i].dy);
+    for (final s in allStrokes) {
+      if (s.docId != null || s.workspaceId != workspaceId || s.points.isEmpty) {
+        continue;
       }
+      final hl = s.highlighter;
+      final color = hl ? s.ink.withValues(alpha: 0.34) : s.ink;
+      if (s.points.length == 1) {
+        canvas.drawCircle(
+          s.points[0],
+          s.width * 0.5,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
+        continue;
+      }
+      final path = cache.fetch(s.id, () => buildSmoothInkPath(s.points));
       canvas.drawPath(
         path,
         Paint()
-          ..color = hl ? c.withValues(alpha: 0.34) : c
-          ..strokeWidth = w
+          ..color = color
+          ..strokeWidth = s.width
           ..style = PaintingStyle.stroke
           ..strokeCap = StrokeCap.round
           ..strokeJoin = StrokeJoin.round,
       );
     }
-
-    for (final s in strokes) {
-      draw(s.points, s.ink, s.width, s.highlighter);
-    }
-    draw(livePoints, liveColor, liveWidth, liveHighlighter);
     canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant _CanvasStrokePainter old) =>
-      livePoints.isNotEmpty ||
-      old.livePoints.isNotEmpty ||
-      old.strokes.length != strokes.length ||
       old.pan != pan ||
       old.zoom != zoom ||
-      old.liveColor != liveColor ||
-      old.liveWidth != liveWidth ||
-      old.liveHighlighter != liveHighlighter;
+      old.cache != cache ||
+      old.workspaceId != workspaceId ||
+      !sameInkStrokes(old.allStrokes, allStrokes);
 }
 
 class _ConnectionPainter extends CustomPainter {

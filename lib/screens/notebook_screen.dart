@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
@@ -16,6 +17,7 @@ import '../services/theme_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_widgets.dart';
 import '../widgets/brand_mark.dart';
+import '../widgets/ink_painting.dart';
 
 const double _nbPageW = 850;
 const double _nbPageH = 1100;
@@ -73,10 +75,14 @@ class _NotebookScreenState extends State<NotebookScreen> {
     const _PenSlot(Color(0xFF7C3AED), 2.2, 'pencil'),
   ];
 
-  // Live drawing / shape state
-  List<InkPointData>? _livePoints;
-  Offset? _shapeStart;
-  Offset? _shapeEnd;
+  // Live drawing / shape state (controller-driven, no setState per pen move)
+  final _inkCtrl = LiveInkController();
+  final _inkCache = InkPathCache();
+  final _inkRepaint = ValueNotifier<int>(0);
+  int? _activePointer;
+  PointerDeviceKind? _activePointerKind;
+  int _lastStylusUpMs = 0;
+  bool _eraseDirty = false;
 
   // Undo/redo snapshots of current notebook pages
   final List<String> _undoStack = [];
@@ -110,6 +116,9 @@ class _NotebookScreenState extends State<NotebookScreen> {
   void dispose() {
     _lib.removeListener(_onLib);
     _focusTimer?.cancel();
+    unawaited(_lib.flushNow());
+    _inkCtrl.dispose();
+    _inkRepaint.dispose();
     _titleCtrl.dispose();
     _scrollY.dispose();
     _scrollX.dispose();
@@ -1544,76 +1553,217 @@ class _NotebookScreenState extends State<NotebookScreen> {
     }
   }
 
+  bool get _isInkTool =>
+      _tool == PenToolType.pen ||
+      _tool == PenToolType.pencil ||
+      _tool == PenToolType.marker ||
+      _tool == PenToolType.highlighter ||
+      _tool == PenToolType.eraser ||
+      _tool == PenToolType.shape ||
+      _tool == PenToolType.lasso;
+
+  bool _nbEraseAt(Offset pt) {
+    final before = _page.strokes.length + _page.shapes.length;
+    _page.strokes.removeWhere(
+      (s) => s.points.any((p) => (p.offset - pt).distance < 18),
+    );
+    _page.shapes.removeWhere(
+      (sh) => (sh.start - pt).distance < 24 || (sh.end - pt).distance < 24,
+    );
+    final removed = _page.strokes.length + _page.shapes.length != before;
+    if (removed) _inkRepaint.value++;
+    return removed;
+  }
+
+  bool _isStylus(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.stylus ||
+      kind == PointerDeviceKind.invertedStylus;
+
+  bool get _palmRejectionActive =>
+      nowMs() - _lastStylusUpMs < 600;
+
+  void _nbPointerDown(PointerDownEvent e) {
+    final isStylus = _isStylus(e.kind);
+    // Reject stray touch/palm events immediately after stylus use or while a
+    // stylus stroke is already active.
+    if (!isStylus) {
+      if (_activePointer != null) return;
+      if (_isInkTool && _palmRejectionActive) return;
+    } else if (_activePointer != null &&
+        _activePointerKind != null &&
+        !_isStylus(_activePointerKind!)) {
+      // Apple Pencil always preempts an accidental palm/touch pointer.
+      _inkCtrl.clearAll();
+      _eraseDirty = false;
+      _activePointer = null;
+      _activePointerKind = null;
+    } else if (_activePointer != null) {
+      return;
+    }
+
+    final pt = e.localPosition / _zoom;
+
+    // Eraser end of stylus always erases.
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      _activePointer = e.pointer;
+      _activePointerKind = e.kind;
+      _eraseDirty = false;
+      _recordUndo();
+      if (_nbEraseAt(pt)) _eraseDirty = true;
+      return;
+    }
+
+    if (_tool == PenToolType.shape) {
+      _activePointer = e.pointer;
+      _activePointerKind = e.kind;
+      _inkCtrl.beginShape(
+        pt,
+        _shapeKind,
+        color: colorFromInt(_inkColor),
+        width: _strokeWidth,
+      );
+      return;
+    }
+    if (_tool == PenToolType.eraser) {
+      _activePointer = e.pointer;
+      _activePointerKind = e.kind;
+      _eraseDirty = false;
+      _recordUndo();
+      if (_nbEraseAt(pt)) _eraseDirty = true;
+      return;
+    }
+    // Apple Pencil draws automatically even when Hand/Select mode is active.
+    if (_tool == PenToolType.pen ||
+        _tool == PenToolType.pencil ||
+        _tool == PenToolType.marker ||
+        _tool == PenToolType.highlighter ||
+        isStylus) {
+      _activePointer = e.pointer;
+      _activePointerKind = e.kind;
+      final hl = _tool == PenToolType.highlighter;
+      final tip = (_tool == PenToolType.pen ||
+              _tool == PenToolType.pencil ||
+              _tool == PenToolType.marker ||
+              _tool == PenToolType.highlighter)
+          ? _tool.name
+          : 'pen';
+      _inkCtrl.beginStroke(
+        pt,
+        color: colorFromInt(_inkColor),
+        width: hl ? math.max(12, _strokeWidth * 3) : _strokeWidth,
+        highlighter: hl,
+        tip: tip,
+      );
+    }
+  }
+
+  void _nbPointerMove(PointerMoveEvent e) {
+    if (_activePointer != e.pointer) return;
+    final pt = e.localPosition / _zoom;
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      if (_nbEraseAt(pt)) _eraseDirty = true;
+      return;
+    }
+    if (_tool == PenToolType.shape && _inkCtrl.shapeStart != null) {
+      _inkCtrl.updateShape(pt);
+      return;
+    }
+    if (_inkCtrl.isDrawing) {
+      _inkCtrl.addPoint(pt, minDistance: 1.2);
+      return;
+    }
+    if (_tool == PenToolType.eraser) {
+      if (_nbEraseAt(pt)) _eraseDirty = true;
+    }
+  }
+
+  void _nbPointerUp(PointerUpEvent e) {
+    if (_activePointer != e.pointer) return;
+    if (_isStylus(e.kind)) _lastStylusUpMs = nowMs();
+    _activePointer = null;
+    _activePointerKind = null;
+    if (e.kind == PointerDeviceKind.invertedStylus) {
+      if (_eraseDirty) {
+        _lib.saveNotebook(nb, notify: false);
+        _eraseDirty = false;
+        _inkRepaint.value++;
+      }
+      return;
+    }
+    if (_inkCtrl.shapeStart != null) {
+      final a = _inkCtrl.shapeStart!;
+      final b = _inkCtrl.shapeEnd ?? a;
+      final kind = _inkCtrl.shapeKind;
+      final color = _inkCtrl.color.toARGB32();
+      final width = _inkCtrl.width;
+      _inkCtrl.clearShape();
+      if ((a - b).distance > 8) {
+        _recordUndo();
+        _page.shapes.add(
+          NotebookShape(
+            id: newId('sh_'),
+            kind: kind,
+            start: a,
+            end: b,
+            color: color,
+            width: width,
+          ),
+        );
+        _lib.recordStudyMark(1);
+        _inkRepaint.value++;
+        _lib.saveNotebook(nb, notify: false);
+      }
+      return;
+    }
+    if (_inkCtrl.isDrawing) {
+      final pts = _inkCtrl.takeStroke();
+      if (pts.isNotEmpty) {
+        _recordUndo();
+        _page.strokes.add(
+          NotebookStroke(
+            points: pts.map((p) => InkPointData(p)).toList(),
+            color: _inkCtrl.color.toARGB32(),
+            width: _inkCtrl.width,
+            highlighter: _inkCtrl.highlighter,
+            tip: _inkCtrl.tip,
+          ),
+        );
+        _lib.recordStudyMark(1);
+        _inkRepaint.value++;
+        _lib.saveNotebook(nb, notify: false);
+      }
+      return;
+    }
+    if (_eraseDirty) {
+      _lib.saveNotebook(nb, notify: false);
+      _eraseDirty = false;
+      _inkRepaint.value++;
+    }
+  }
+
+  void _nbPointerCancel(PointerCancelEvent e) {
+    if (_activePointer != e.pointer) return;
+    if (_isStylus(e.kind)) _lastStylusUpMs = nowMs();
+    _activePointer = null;
+    _activePointerKind = null;
+    _inkCtrl.clearAll();
+    if (_eraseDirty) {
+      _lib.saveNotebook(nb, notify: false);
+      _eraseDirty = false;
+    }
+  }
+
   Widget _buildPaperCanvas(Color paperBg) {
     final isDarkPaper = _page.tint == NotebookTint.dark;
     final w = _nbPageW * _zoom;
     final h = _nbPageH * _zoom;
 
-    return GestureDetector(
-      onPanStart: (d) {
-        final pt = d.localPosition / _zoom;
-        if (_tool == PenToolType.shape) {
-          setState(() {
-            _shapeStart = pt;
-            _shapeEnd = pt;
-          });
-        } else if (_tool == PenToolType.eraser) {
-          _recordUndo();
-          _page.strokes.removeWhere((s) => s.points.any((p) => (p.offset - pt).distance < 18));
-          _page.shapes.removeWhere((sh) => (sh.start - pt).distance < 24 || (sh.end - pt).distance < 24);
-          _lib.saveNotebook(nb);
-        } else if (_tool == PenToolType.pen ||
-            _tool == PenToolType.pencil ||
-            _tool == PenToolType.marker ||
-            _tool == PenToolType.highlighter) {
-          setState(() => _livePoints = [InkPointData(pt)]);
-        }
-      },
-      onPanUpdate: (d) {
-        final pt = d.localPosition / _zoom;
-        if (_tool == PenToolType.shape && _shapeStart != null) {
-          setState(() => _shapeEnd = pt);
-        } else if (_livePoints != null) {
-          setState(() => _livePoints!.add(InkPointData(pt)));
-        }
-      },
-      onPanEnd: (_) {
-        if (_tool == PenToolType.shape && _shapeStart != null && _shapeEnd != null) {
-          if ((_shapeStart! - _shapeEnd!).distance > 8) {
-            _recordUndo();
-            _page.shapes.add(
-              NotebookShape(
-                id: newId('sh_'),
-                kind: _shapeKind,
-                start: _shapeStart!,
-                end: _shapeEnd!,
-                color: _inkColor,
-                width: _strokeWidth,
-              ),
-            );
-            _lib.recordStudyMark(1);
-            _lib.saveNotebook(nb);
-          }
-          setState(() {
-            _shapeStart = null;
-            _shapeEnd = null;
-          });
-        } else if (_livePoints != null && _livePoints!.length >= 2) {
-          _recordUndo();
-          _page.strokes.add(
-            NotebookStroke(
-              points: [..._livePoints!],
-              color: _inkColor,
-              width: _tool == PenToolType.highlighter ? math.max(12, _strokeWidth * 3) : _strokeWidth,
-              highlighter: _tool == PenToolType.highlighter,
-              tip: _tool.name,
-            ),
-          );
-          _lib.recordStudyMark(1);
-          _lib.saveNotebook(nb);
-          setState(() => _livePoints = null);
-        }
-      },
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: _nbPointerDown,
+      onPointerMove: _nbPointerMove,
+      onPointerUp: _nbPointerUp,
+      onPointerCancel: _nbPointerCancel,
       child: Container(
         width: w,
         height: h,
@@ -1621,7 +1771,13 @@ class _NotebookScreenState extends State<NotebookScreen> {
           color: paperBg,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: context.border),
-          boxShadow: const [BoxShadow(color: Color(0x1C000000), blurRadius: 24, offset: Offset(0, 10))],
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x1C000000),
+              blurRadius: 24,
+              offset: Offset(0, 10),
+            ),
+          ],
         ),
         child: Transform.scale(
           scale: _zoom,
@@ -1643,28 +1799,39 @@ class _NotebookScreenState extends State<NotebookScreen> {
                   ),
                 ),
 
-                // Ink strokes & shapes
+                // Committed ink strokes & shapes
                 Positioned.fill(
                   child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: _NotebookInkPainter(
-                        strokes: _page.strokes,
-                        shapes: _page.shapes,
-                        livePoints: _livePoints,
-                        liveColor: colorFromInt(_inkColor),
-                        liveWidth: _tool == PenToolType.highlighter ? math.max(12, _strokeWidth * 3) : _strokeWidth,
-                        liveHighlighter: _tool == PenToolType.highlighter,
-                        liveTip: _tool.name,
-                        liveShapeStart: _shapeStart,
-                        liveShapeEnd: _shapeEnd,
-                        liveShapeKind: _shapeKind,
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        painter: _NotebookInkPainter(
+                          strokes: _page.strokes,
+                          shapes: _page.shapes,
+                          cache: _inkCache,
+                          repaint: _inkRepaint,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                // Live ink / shape (repaints via controller, no setState per move)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        painter: LiveInkPainter(
+                          controller: _inkCtrl,
+                          squareMarkerCap: true,
+                        ),
                       ),
                     ),
                   ),
                 ),
 
                 // Draggable sticky / text / checklist / sticker / image items
-                for (final s in _page.stickies) _buildNotebookItem(s, isDarkPaper),
+                for (final s in _page.stickies)
+                  _buildNotebookItem(s, isDarkPaper),
               ],
             ),
           ),
@@ -1683,7 +1850,9 @@ class _NotebookScreenState extends State<NotebookScreen> {
     return Positioned(
       left: s.position.dx,
       top: s.position.dy,
-      child: GestureDetector(
+      child: IgnorePointer(
+        ignoring: _isInkTool,
+        child: GestureDetector(
         onPanUpdate: (d) {
           setState(() => s.position += d.delta);
         },
@@ -1832,6 +2001,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
           ),
         ),
       ),
+        ),
     );
   }
 }
@@ -1924,53 +2094,58 @@ class _PaperPatternPainter extends CustomPainter {
 class _NotebookInkPainter extends CustomPainter {
   final List<NotebookStroke> strokes;
   final List<NotebookShape> shapes;
-  final List<InkPointData>? livePoints;
-  final Color liveColor;
-  final double liveWidth;
-  final bool liveHighlighter;
-  final String liveTip;
-  final Offset? liveShapeStart;
-  final Offset? liveShapeEnd;
-  final ShapeKind liveShapeKind;
+  final InkPathCache cache;
 
   _NotebookInkPainter({
     required this.strokes,
     required this.shapes,
-    required this.livePoints,
-    required this.liveColor,
-    required this.liveWidth,
-    required this.liveHighlighter,
-    required this.liveTip,
-    required this.liveShapeStart,
-    required this.liveShapeEnd,
-    required this.liveShapeKind,
+    required this.cache,
+    super.repaint,
   });
 
-  void _drawStroke(Canvas canvas, List<InkPointData> pts, Color c, double w, bool hl, String tip) {
-    if (pts.length < 2) return;
-    final path = Path()..moveTo(pts.first.offset.dx, pts.first.offset.dy);
-    for (var i = 1; i < pts.length; i++) {
-      path.lineTo(pts[i].offset.dx, pts[i].offset.dy);
-    }
-    final alpha = hl
+  void _drawStroke(Canvas canvas, NotebookStroke s) {
+    if (s.points.isEmpty) return;
+    final alpha = s.highlighter
         ? 0.34
-        : tip == 'pencil'
+        : s.tip == 'pencil'
             ? 0.72
-            : tip == 'marker'
+            : s.tip == 'marker'
                 ? 0.85
                 : 1.0;
+    final color = s.ink.withValues(alpha: alpha);
+    if (s.points.length == 1) {
+      canvas.drawCircle(
+        s.points[0].offset,
+        s.width * 0.5,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.fill,
+      );
+      return;
+    }
+    final path = cache.fetch(
+      s.id,
+      () => buildSmoothInkPath(s.points.map((p) => p.offset).toList()),
+    );
     canvas.drawPath(
       path,
       Paint()
-        ..color = c.withValues(alpha: alpha)
-        ..strokeWidth = w
+        ..color = color
+        ..strokeWidth = s.width
         ..style = PaintingStyle.stroke
-        ..strokeCap = tip == 'marker' ? StrokeCap.square : StrokeCap.round
+        ..strokeCap = s.tip == 'marker' ? StrokeCap.square : StrokeCap.round
         ..strokeJoin = StrokeJoin.round,
     );
   }
 
-  void _drawShape(Canvas canvas, ShapeKind kind, Offset a, Offset b, Color c, double w) {
+  void _drawShape(
+    Canvas canvas,
+    ShapeKind kind,
+    Offset a,
+    Offset b,
+    Color c,
+    double w,
+  ) {
     final paint = Paint()
       ..color = c
       ..strokeWidth = w
@@ -1990,8 +2165,16 @@ class _NotebookInkPainter extends CustomPainter {
         canvas.drawLine(a, b, paint);
         final angle = math.atan2(b.dy - a.dy, b.dx - a.dx);
         const len = 14.0;
-        canvas.drawLine(b, b - Offset(math.cos(angle - 0.45), math.sin(angle - 0.45)) * len, paint);
-        canvas.drawLine(b, b - Offset(math.cos(angle + 0.45), math.sin(angle + 0.45)) * len, paint);
+        canvas.drawLine(
+          b,
+          b - Offset(math.cos(angle - 0.45), math.sin(angle - 0.45)) * len,
+          paint,
+        );
+        canvas.drawLine(
+          b,
+          b - Offset(math.cos(angle + 0.45), math.sin(angle + 0.45)) * len,
+          paint,
+        );
         break;
     }
   }
@@ -1999,19 +2182,16 @@ class _NotebookInkPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     for (final s in strokes) {
-      _drawStroke(canvas, s.points, s.ink, s.width, s.highlighter, s.tip);
-    }
-    if (livePoints != null) {
-      _drawStroke(canvas, livePoints!, liveColor, liveWidth, liveHighlighter, liveTip);
+      _drawStroke(canvas, s);
     }
     for (final sh in shapes) {
       _drawShape(canvas, sh.kind, sh.start, sh.end, sh.ink, sh.width);
     }
-    if (liveShapeStart != null && liveShapeEnd != null) {
-      _drawShape(canvas, liveShapeKind, liveShapeStart!, liveShapeEnd!, liveColor, liveWidth);
-    }
   }
 
   @override
-  bool shouldRepaint(covariant _NotebookInkPainter old) => true;
+  bool shouldRepaint(covariant _NotebookInkPainter old) =>
+      old.cache != cache ||
+      !sameNotebookStrokes(old.strokes, strokes) ||
+      !sameNotebookShapes(old.shapes, shapes);
 }
