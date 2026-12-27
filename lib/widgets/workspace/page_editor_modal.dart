@@ -15,6 +15,7 @@ Future<void> showPageEditorModal(
   required Matter matter,
   required MatterDoc doc,
   required VoidCallback onUpdated,
+  VoidCallback? onBeforeEdit,
 }) {
   return showDialog<void>(
     context: context,
@@ -22,6 +23,7 @@ Future<void> showPageEditorModal(
       matter: matter,
       doc: doc,
       onUpdated: onUpdated,
+      onBeforeEdit: onBeforeEdit,
     ),
   );
 }
@@ -30,11 +32,13 @@ class _PageEditorDialog extends StatefulWidget {
   final Matter matter;
   final MatterDoc doc;
   final VoidCallback onUpdated;
+  final VoidCallback? onBeforeEdit;
 
   const _PageEditorDialog({
     required this.matter,
     required this.doc,
     required this.onUpdated,
+    this.onBeforeEdit,
   });
 
   @override
@@ -89,8 +93,11 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
     if (mounted) setState(() {});
   }
 
+  void _recordBeforeEdit() => widget.onBeforeEdit?.call();
+
   void _rotateSelected(int delta) {
     if (_selected.isEmpty) return;
+    _recordBeforeEdit();
     for (final p in _selected) {
       final cur = widget.doc.pageRotations[p] ?? 0;
       widget.doc.pageRotations[p] = ((cur + delta) % 360 + 360) % 360;
@@ -100,6 +107,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
 
   void _toggleHideSelected() {
     if (_selected.isEmpty) return;
+    _recordBeforeEdit();
     for (final p in _selected) {
       if (widget.doc.hiddenPages.contains(p)) {
         widget.doc.hiddenPages.remove(p);
@@ -118,6 +126,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
     if (idx < 0) return;
     final next = idx + dir;
     if (next < 0 || next >= widget.doc.pageOrder.length) return;
+    _recordBeforeEdit();
     widget.doc.pageOrder.removeAt(idx);
     widget.doc.pageOrder.insert(next, page);
     _save();
@@ -125,6 +134,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
 
   void _insertBlankPage() {
     _ensureOrder();
+    _recordBeforeEdit();
     widget.doc.pageCount += 1;
     final newPage = widget.doc.pageCount;
     widget.doc.pageTexts[newPage] = '(Blank inserted page $newPage)';
@@ -142,10 +152,18 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
 
   Future<void> _splitToNewDoc() async {
     if (_selected.isEmpty) return;
+    _recordBeforeEdit();
     final picked = _selected.toList()..sort();
     final texts = <int, String>{};
+    final lines = <int, List<DocTextLine>>{};
     for (var i = 0; i < picked.length; i++) {
       texts[i + 1] = widget.doc.pageTexts[picked[i]] ?? '';
+      final srcLines = widget.doc.pageTextLines[picked[i]];
+      if (srcLines != null && srcLines.isNotEmpty) {
+        lines[i + 1] = [
+          for (final l in srcLines) DocTextLine.fromJson(l.toJson())!,
+        ];
+      }
     }
     final splitDoc = MatterDoc(
       id: newId('d_'),
@@ -155,6 +173,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
       pageCount: picked.length,
       importedAt: nowMs(),
       pageTexts: texts,
+      pageTextLines: lines,
     );
     final raw = LibraryService.instance.pdfBytesFor(widget.doc);
     if (raw != null) {
@@ -171,10 +190,17 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
 
   Future<void> _mergeDoc(MatterDoc other) async {
     _ensureOrder();
+    _recordBeforeEdit();
     final baseCount = widget.doc.pageCount;
     for (var i = 1; i <= other.pageCount; i++) {
       final np = baseCount + i;
       widget.doc.pageTexts[np] = other.pageTexts[i] ?? 'Merged from ${other.name}, p. $i';
+      final otherLines = other.pageTextLines[i];
+      if (otherLines != null && otherLines.isNotEmpty) {
+        widget.doc.pageTextLines[np] = [
+          for (final l in otherLines) DocTextLine.fromJson(l.toJson())!,
+        ];
+      }
       widget.doc.pageOrder.add(np);
     }
     widget.doc.pageCount += other.pageCount;
@@ -187,6 +213,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
   }
 
   void _applyBates() {
+    _recordBeforeEdit();
     widget.doc.batesPrefix = _batesPrefixCtrl.text.trim();
     widget.doc.batesStart = int.tryParse(_batesStartCtrl.text.trim()) ?? 1;
     widget.doc.batesDigits = _batesDigits;
@@ -197,6 +224,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
   }
 
   void _clearBates() {
+    _recordBeforeEdit();
     widget.doc.batesPrefix = null;
     widget.doc.batesStart = null;
     _save();
@@ -669,6 +697,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
             ),
             TextButton.icon(
               onPressed: () {
+                _recordBeforeEdit();
                 labels.add(PageLabelRange(
                   startPage: labels.isEmpty ? 1 : (labels.last.startPage + 1),
                   style: 'D',
@@ -718,6 +747,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       onPressed: () {
+                        _recordBeforeEdit();
                         labels.removeAt(i);
                         _save();
                       },
@@ -734,6 +764,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(isDense: true, labelText: 'Page'),
                         onChanged: (v) {
+                          _recordBeforeEdit();
                           labels[i].startPage = (int.tryParse(v) ?? 1).clamp(1, 9999);
                           _save();
                         },
@@ -754,6 +785,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
                           DropdownMenuItem(value: '', child: Text('Prefix only')),
                         ],
                         onChanged: (v) {
+                          _recordBeforeEdit();
                           labels[i].style = v ?? 'D';
                           _save();
                         },
@@ -769,6 +801,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
                         initialValue: labels[i].prefix,
                         decoration: const InputDecoration(isDense: true, labelText: 'Prefix'),
                         onChanged: (v) {
+                          _recordBeforeEdit();
                           labels[i].prefix = v;
                           _save();
                         },
@@ -782,6 +815,7 @@ class _PageEditorDialogState extends State<_PageEditorDialog> {
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(isDense: true, labelText: 'Start #'),
                         onChanged: (v) {
+                          _recordBeforeEdit();
                           labels[i].start = int.tryParse(v) ?? 1;
                           _save();
                         },

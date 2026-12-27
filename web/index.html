@@ -59,6 +59,144 @@
       cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.6.82/cmaps/',
       cMapPacked: true,
     };
+    /**
+     * Extracts per-page text plus laid-out line boxes in normalized (0..1)
+     * viewport coordinates so pen/lasso selections map to real rendered lines.
+     * Returns a JSON string: { texts: {page: string}, lines: {page: [{text, rect:[l,t,w,h]}]} }.
+     */
+    globalThis.pdfExtractTextData = async function (bytes) {
+      const out = { texts: {}, lines: {} };
+      try {
+        const opts = Object.assign({ data: bytes }, globalThis.pdfRenderOptions || {});
+        const task = pdfjsLib.getDocument(opts);
+        const doc = await task.promise;
+        try {
+          const limit = Math.min(doc.numPages, 80);
+          for (let p = 1; p <= limit; p++) {
+            try {
+              const page = await doc.getPage(p);
+              const viewport = page.getViewport({ scale: 1 });
+              const content = await page.getTextContent();
+              const vw = viewport.width || 1;
+              const vh = viewport.height || 1;
+              const raw = [];
+              for (const item of content.items || []) {
+                const str = typeof item.str === 'string' ? item.str : '';
+                if (!str.trim()) continue;
+                const tr = item.transform || [1, 0, 0, 1, 0, 0];
+                const tx = pdfjsLib.Util.transform(viewport.transform, tr);
+                const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(tr[3]) || 10;
+                const hLen = Math.hypot(tx[0], tx[1]) || 1;
+                const vLen = Math.hypot(tx[2], tx[3]) || 1;
+                const width = (typeof item.width === 'number' && item.width > 0)
+                  ? item.width
+                  : Math.max(fontHeight * str.length * 0.5, 1);
+                const x0 = tx[4];
+                const y0 = tx[5];
+                const x1 = x0 + (tx[0] / hLen) * width;
+                const y1 = y0 + (tx[1] / hLen) * width;
+                const ux = tx[2] / vLen;
+                const uy = tx[3] / vLen;
+                const ax = x0 + ux * 0.82 * fontHeight;
+                const ay = y0 + uy * 0.82 * fontHeight;
+                const bx = x0 - ux * 0.22 * fontHeight;
+                const by = y0 - uy * 0.22 * fontHeight;
+                const cx = x1 + ux * 0.82 * fontHeight;
+                const cy = y1 + uy * 0.82 * fontHeight;
+                const dx = x1 - ux * 0.22 * fontHeight;
+                const dy = y1 - uy * 0.22 * fontHeight;
+                let left = Math.min(ax, bx, cx, dx) / vw;
+                let top = Math.min(ay, by, cy, dy) / vh;
+                let right = Math.max(ax, bx, cx, dx) / vw;
+                let bottom = Math.max(ay, by, cy, dy) / vh;
+                if (right - left <= 0.0001 || bottom - top <= 0.0001) continue;
+                if (right < 0 || top < 0 || left > 1 || bottom > 1) continue;
+                left = Math.max(0, Math.min(1, left));
+                top = Math.max(0, Math.min(1, top));
+                right = Math.max(0, Math.min(1, right));
+                bottom = Math.max(0, Math.min(1, bottom));
+                raw.push({
+                  str,
+                  left,
+                  top,
+                  right,
+                  bottom,
+                  baseline: (y0 / vh),
+                  lineHeight: Math.max(0.004, fontHeight / vh),
+                  eol: !!item.hasEOL,
+                });
+              }
+              raw.sort((a, b) => (a.baseline - b.baseline) || (a.left - b.left));
+              const grouped = [];
+              let cur = null;
+              for (const it of raw) {
+                const sameLine = cur &&
+                  Math.abs(it.baseline - cur.baseline) <= Math.max(it.lineHeight, cur.lineHeight) * 0.6 &&
+                  it.left <= cur.right + Math.max(0.025, cur.lineHeight * 2.2);
+                if (sameLine) {
+                  const gap = it.left - cur.right;
+                  const needSpace = gap > 0.0015 &&
+                    !/\s$/.test(cur.text) && !/^\s/.test(it.str);
+                  cur.text += (needSpace ? ' ' : '') + it.str;
+                  cur.right = Math.max(cur.right, it.right);
+                  cur.top = Math.min(cur.top, it.top);
+                  cur.bottom = Math.max(cur.bottom, it.bottom);
+                  cur.baseline = (cur.baseline + it.baseline) * 0.5;
+                  cur.lastEol = it.eol;
+                } else {
+                  if (cur) grouped.push(cur);
+                  cur = {
+                    text: it.str,
+                    left: it.left,
+                    top: it.top,
+                    right: it.right,
+                    bottom: it.bottom,
+                    baseline: it.baseline,
+                    lineHeight: it.lineHeight,
+                    lastEol: it.eol,
+                  };
+                }
+                if (it.eol && cur) {
+                  grouped.push(cur);
+                  cur = null;
+                }
+              }
+              if (cur) grouped.push(cur);
+              // Re-sort into visual reading order after EOL splitting.
+              grouped.sort((a, b) => {
+                const tol = Math.max(a.bottom - a.top, b.bottom - b.top) * 0.5;
+                if (Math.abs(a.top - b.top) > tol) return a.top - b.top;
+                return a.left - b.left;
+              });
+              const lines = [];
+              for (const g of grouped) {
+                const text = g.text.replace(/\s+/g, ' ').trim();
+                const w = g.right - g.left;
+                const h = g.bottom - g.top;
+                if (!text || w <= 0 || h <= 0) continue;
+                lines.push({
+                  text,
+                  rect: [
+                    Math.round(g.left * 10000) / 10000,
+                    Math.round(g.top * 10000) / 10000,
+                    Math.round(w * 10000) / 10000,
+                    Math.round(h * 10000) / 10000,
+                  ],
+                });
+                if (lines.length >= 400) break;
+              }
+              if (lines.length) {
+                out.lines[p] = lines;
+                out.texts[p] = lines.map((l) => l.text).join('\n');
+              }
+            } catch (_) {}
+          }
+        } finally {
+          try { await doc.destroy(); } catch (_) {}
+        }
+      } catch (_) {}
+      return JSON.stringify(out);
+    };
   </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>

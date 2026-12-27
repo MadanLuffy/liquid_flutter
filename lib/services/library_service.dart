@@ -59,6 +59,8 @@ class LibraryService extends ChangeNotifier {
   static const String _sharesKey = 'lib_shares';
   static const String _settingsKey = 'app_settings_v1';
   static const String _streakKey = 'study_streak_v1';
+  static const String _matterPrefix = 'matter_';
+  static const String _notebookPrefix = 'nb_';
 
   final List<Folder> _folders = [];
   final List<Matter> _matters = [];
@@ -73,6 +75,10 @@ class LibraryService extends ChangeNotifier {
 
   Timer? _saveTimer;
   bool _dirty = false;
+  bool _dirtyIndex = false;
+  bool _dirtyAllItems = false;
+  final Set<String> _dirtyMatterIds = <String>{};
+  final Set<String> _dirtyNotebookIds = <String>{};
 
   bool get loaded => _loaded;
   String get owner => AuthService.instance.ownerKey;
@@ -88,18 +94,34 @@ class LibraryService extends ChangeNotifier {
       StorageService.instance.getString(_foldersKey),
       (json) => _folders.add(Folder.fromJson(json)),
     );
-    _decode(
+    var migrated = false;
+    migrated |= _loadCollection(
       StorageService.instance.getString(_mattersKey),
-      (json) => _matters.add(Matter.fromJson(json)),
+      itemPrefix: _matterPrefix,
+      legacyDetector: (json) =>
+          json.containsKey('docs') ||
+          json.containsKey('excerpts') ||
+          json.containsKey('strokes') ||
+          json.containsKey('notes') ||
+          json.containsKey('tasks'),
+      fromJson: Matter.fromJson,
+      add: _matters.add,
     );
-    _decode(
+    migrated |= _loadCollection(
       StorageService.instance.getString(_notebooksKey),
-      (json) => _notebooks.add(Notebook.fromJson(json)),
+      itemPrefix: _notebookPrefix,
+      legacyDetector: (json) =>
+          json.containsKey('pages') || json.containsKey('marks'),
+      fromJson: Notebook.fromJson,
+      add: _notebooks.add,
     );
     _decode(
       StorageService.instance.getString(_sharesKey),
       (json) => _shares.add(Share.fromJson(json)),
     );
+    if (migrated) {
+      await _migrateLegacyCollections();
+    }
     final rawSettings = StorageService.instance.getString(_settingsKey);
     if (rawSettings != null && rawSettings.isNotEmpty) {
       try {
@@ -128,6 +150,102 @@ class LibraryService extends ChangeNotifier {
         add(Map<String, dynamic>.from(item));
       }
     } catch (_) {}
+  }
+
+  /// Loads a collection whose index (`lib_matters` / `lib_notebooks`) may be
+  /// either the legacy full-object array or the new lightweight metadata index
+  /// pointing at per-item keys (`matter_<id>` / `nb_<id>`).
+  ///
+  /// Returns true when legacy full objects were encountered and need migrating.
+  bool _loadCollection<T>(
+    String? raw, {
+    required String itemPrefix,
+    required bool Function(Map<String, dynamic>) legacyDetector,
+    required T Function(Map<String, dynamic>) fromJson,
+    required void Function(T) add,
+  }) {
+    if (raw == null || raw.isEmpty) return false;
+    var foundLegacy = false;
+    try {
+      final list = jsonDecode(raw) as List;
+      for (final item in list.whereType<Map>()) {
+        final json = Map<String, dynamic>.from(item);
+        if (legacyDetector(json)) {
+          foundLegacy = true;
+          add(fromJson(json));
+          continue;
+        }
+        final id = json['id'] as String?;
+        T? loaded;
+        if (id != null) {
+          final itemRaw = StorageService.instance.getString('$itemPrefix$id');
+          if (itemRaw != null && itemRaw.isNotEmpty) {
+            try {
+              loaded = fromJson(
+                Map<String, dynamic>.from(jsonDecode(itemRaw) as Map),
+              );
+            } catch (_) {}
+          }
+        }
+        add(loaded ?? fromJson(json));
+      }
+    } catch (_) {}
+    return foundLegacy;
+  }
+
+  Map<String, dynamic> _matterIndexEntry(Matter m) => {
+        'id': m.id,
+        'name': m.name,
+        'owner': m.owner,
+        'folderId': m.folderId,
+        'createdAt': m.createdAt,
+        'updatedAt': m.updatedAt,
+        'lastOpenedAt': m.lastOpenedAt,
+      };
+
+  Map<String, dynamic> _notebookIndexEntry(Notebook n) => {
+        'id': n.id,
+        'title': n.title,
+        'owner': n.owner,
+        'tag': n.tag,
+        'mode': n.mode.name,
+        'coverColor': n.coverColor,
+        'createdAt': n.createdAt,
+        'updatedAt': n.updatedAt,
+        'lastOpenedAt': n.lastOpenedAt,
+      };
+
+  Future<void> _migrateLegacyCollections() async {
+    final writes = <Future<void>>[];
+    for (final m in _matters) {
+      writes.add(
+        StorageService.instance.setString(
+          '$_matterPrefix${m.id}',
+          jsonEncode(m.toJson()),
+        ),
+      );
+    }
+    for (final n in _notebooks) {
+      writes.add(
+        StorageService.instance.setString(
+          '$_notebookPrefix${n.id}',
+          jsonEncode(n.toJson()),
+        ),
+      );
+    }
+    writes.add(
+      StorageService.instance.setString(
+        _mattersKey,
+        jsonEncode(_matters.map(_matterIndexEntry).toList()),
+      ),
+    );
+    writes.add(
+      StorageService.instance.setString(
+        _notebooksKey,
+        jsonEncode(_notebooks.map(_notebookIndexEntry).toList()),
+      ),
+    );
+    await Future.wait(writes);
   }
 
   void _onAuthChanged() {
@@ -270,6 +388,8 @@ class LibraryService extends ChangeNotifier {
       await _seedDemo(me);
       await StorageService.instance.setString(seededKey, '1');
       _dirty = true;
+      _dirtyAllItems = true;
+      _dirtyIndex = true;
       await _flush();
       notifyListeners();
     } catch (e) {
@@ -280,7 +400,7 @@ class LibraryService extends ChangeNotifier {
   Future<Matter> loadSampleMatter() async {
     final matter = await _buildSampleMatter(owner);
     _matters.add(matter);
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
     return matter;
   }
@@ -665,8 +785,25 @@ class LibraryService extends ChangeNotifier {
   // Mutations
   // -------------------------------------------------------------------------
 
-  void _scheduleSave() {
+  /// Schedules a debounced save.
+  ///
+  /// Passing [matterId] or [notebookId] only rewrites that item's per-item key
+  /// plus the tiny metadata index, instead of re-encoding every matter/notebook
+  /// on each ink stroke. Calls without an id (folders, shares, deletes) refresh
+  /// the index/collections; `_dirtyAllItems` is reserved as a safe fallback for
+  /// bulk mutations.
+  void _scheduleSave({
+    String? matterId,
+    String? notebookId,
+    bool allItems = false,
+  }) {
     _dirty = true;
+    if (matterId != null) _dirtyMatterIds.add(matterId);
+    if (notebookId != null) _dirtyNotebookIds.add(notebookId);
+    // Fallback for unscoped mutations: persist every item so nothing is lost.
+    if (matterId == null && notebookId == null && !allItems) allItems = true;
+    if (allItems) _dirtyAllItems = true;
+    _dirtyIndex = true;
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 650), () {
       unawaited(_flush());
@@ -676,20 +813,78 @@ class LibraryService extends ChangeNotifier {
   Future<void> _flush() async {
     if (!_dirty) return;
     _dirty = false;
-    final folders = jsonEncode(_folders.map((f) => f.toJson()).toList());
-    final matters = jsonEncode(_matters.map((m) => m.toJson()).toList());
-    final notebooks = jsonEncode(_notebooks.map((n) => n.toJson()).toList());
-    final shares = jsonEncode(_shares.map((s) => s.toJson()).toList());
-    await Future.wait([
-      StorageService.instance.setString(_foldersKey, folders),
-      StorageService.instance.setString(_mattersKey, matters),
-      StorageService.instance.setString(_notebooksKey, notebooks),
-      StorageService.instance.setString(_sharesKey, shares),
+    final matterIds = _dirtyMatterIds.toList();
+    final notebookIds = _dirtyNotebookIds.toList();
+    final allItems = _dirtyAllItems;
+    final writeIndex = _dirtyIndex;
+    _dirtyMatterIds.clear();
+    _dirtyNotebookIds.clear();
+    _dirtyAllItems = false;
+    _dirtyIndex = false;
+
+    final writes = <Future<void>>[];
+    final matterById = {for (final m in _matters) m.id: m};
+    final notebookById = {for (final n in _notebooks) n.id: n};
+
+    if (allItems) {
+      matterIds
+        ..clear()
+        ..addAll(matterById.keys);
+      notebookIds
+        ..clear()
+        ..addAll(notebookById.keys);
+    }
+    for (final id in matterIds) {
+      final m = matterById[id];
+      if (m != null) {
+        writes.add(
+          StorageService.instance.setString(
+            '$_matterPrefix$id',
+            jsonEncode(m.toJson()),
+          ),
+        );
+      }
+    }
+    for (final id in notebookIds) {
+      final n = notebookById[id];
+      if (n != null) {
+        writes.add(
+          StorageService.instance.setString(
+            '$_notebookPrefix$id',
+            jsonEncode(n.toJson()),
+          ),
+        );
+      }
+    }
+
+    writes.addAll([
+      StorageService.instance.setString(
+        _foldersKey,
+        jsonEncode(_folders.map((f) => f.toJson()).toList()),
+      ),
+      StorageService.instance.setString(
+        _sharesKey,
+        jsonEncode(_shares.map((s) => s.toJson()).toList()),
+      ),
     ]);
+    if (writeIndex) {
+      writes.addAll([
+        StorageService.instance.setString(
+          _mattersKey,
+          jsonEncode(_matters.map(_matterIndexEntry).toList()),
+        ),
+        StorageService.instance.setString(
+          _notebooksKey,
+          jsonEncode(_notebooks.map(_notebookIndexEntry).toList()),
+        ),
+      ]);
+    }
+    await Future.wait(writes);
   }
 
   Future<void> flushNow() async {
     _dirty = true;
+    _dirtyIndex = true;
     _saveTimer?.cancel();
     await _flush();
   }
@@ -697,8 +892,12 @@ class LibraryService extends ChangeNotifier {
   void refreshSort() => notifyListeners();
 
   void markChanged([Matter? matter]) {
-    if (matter != null) matter.updatedAt = nowMs();
-    _scheduleSave();
+    if (matter != null) {
+      matter.updatedAt = nowMs();
+      _scheduleSave(matterId: matter.id);
+    } else {
+      _scheduleSave();
+    }
     notifyListeners();
   }
 
@@ -724,7 +923,7 @@ class LibraryService extends ChangeNotifier {
     for (final pdf in pdfs) {
       await addPdfToMatter(matter, pdf.name, pdf.bytes, notify: false);
     }
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
     return matter;
   }
@@ -742,8 +941,11 @@ class LibraryService extends ChangeNotifier {
       pages = 1;
     }
     Map<int, String> extractedTexts = const {};
+    Map<int, List<DocTextLine>> extractedLines = const {};
     try {
-      extractedTexts = await extractPdfPageTexts(bytes);
+      final data = await extractPdfTextData(bytes);
+      extractedTexts = data.texts;
+      extractedLines = data.lines;
       if (extractedTexts.isNotEmpty) {
         final maxExtracted = extractedTexts.keys.reduce(math.max);
         if (maxExtracted > pages) pages = maxExtracted;
@@ -756,11 +958,12 @@ class LibraryService extends ChangeNotifier {
       size: bytes.length,
       importedAt: nowMs(),
       pageTexts: extractedTexts,
+      pageTextLines: extractedLines,
     );
     await StorageService.instance.setBytes(doc.pdfKey, bytes);
     matter.docs.add(doc);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     if (notify) notifyListeners();
     return doc;
   }
@@ -768,7 +971,7 @@ class LibraryService extends ChangeNotifier {
   Future<void> moveMatterToFolder(Matter matter, String? folderId) async {
     matter.folderId = folderId;
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -787,7 +990,7 @@ class LibraryService extends ChangeNotifier {
     );
     matter.docs.add(doc);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
     return doc;
   }
@@ -807,7 +1010,7 @@ class LibraryService extends ChangeNotifier {
     await StorageService.instance.remove(doc.pdfKey);
     PdfService.instance.evictDocument(doc.id);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -815,7 +1018,7 @@ class LibraryService extends ChangeNotifier {
     if (name.trim().isEmpty) return;
     matter.name = name.trim();
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -829,14 +1032,14 @@ class LibraryService extends ChangeNotifier {
     if (client != null) matter.client = client.trim();
     if (docket != null) matter.docket = docket.trim();
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
   Future<void> touchMatter(Matter matter) async {
     matter.lastOpenedAt = nowMs();
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -850,6 +1053,8 @@ class LibraryService extends ChangeNotifier {
     }
     _matters.removeWhere((m) => m.id == matter.id);
     _shares.removeWhere((s) => s.matterId == matter.id);
+    _dirtyMatterIds.remove(matter.id);
+    await StorageService.instance.remove('$_matterPrefix${matter.id}');
     _scheduleSave();
     notifyListeners();
   }
@@ -857,7 +1062,7 @@ class LibraryService extends ChangeNotifier {
   Future<Matter> duplicateMatter(Matter matter) async {
     final clone = await _cloneMatter(matter, owner, name: '${matter.name} (copy)');
     _matters.add(clone);
-    _scheduleSave();
+    _scheduleSave(matterId: clone.id);
     notifyListeners();
     return clone;
   }
@@ -885,6 +1090,13 @@ class LibraryService extends ChangeNotifier {
         batesStart: doc.batesStart,
         batesDigits: doc.batesDigits,
         pageTexts: Map<int, String>.from(doc.pageTexts),
+        pageTextLines: {
+          for (final e in doc.pageTextLines.entries)
+            e.key: [for (final l in e.value) DocTextLine.fromJson(l.toJson())!],
+        },
+        pageRotations: Map<int, int>.from(doc.pageRotations),
+        hiddenPages: [...doc.hiddenPages],
+        pageOrder: [...doc.pageOrder],
         toc: [...doc.toc],
       );
       docIdMap[doc.id] = newDoc.id;
@@ -1009,7 +1221,7 @@ class LibraryService extends ChangeNotifier {
 
   Future<void> saveMatter(Matter matter, {bool notify = true}) async {
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     if (notify) notifyListeners();
   }
 
@@ -1065,19 +1277,21 @@ class LibraryService extends ChangeNotifier {
       lastOpenedAt: nowMs(),
     );
     _notebooks.add(notebook);
-    _scheduleSave();
+    _scheduleSave(notebookId: notebook.id);
     notifyListeners();
     return notebook;
   }
 
   Future<void> saveNotebook(Notebook notebook, {bool notify = true}) async {
     notebook.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(notebookId: notebook.id);
     if (notify) notifyListeners();
   }
 
   Future<void> deleteNotebook(Notebook notebook) async {
     _notebooks.removeWhere((n) => n.id == notebook.id);
+    _dirtyNotebookIds.remove(notebook.id);
+    await StorageService.instance.remove('$_notebookPrefix${notebook.id}');
     _scheduleSave();
     notifyListeners();
   }
@@ -1139,17 +1353,47 @@ class LibraryService extends ChangeNotifier {
     await StorageService.instance.setBytes(excerpt.imageKey, croppedPng);
     matter.excerpts.add(excerpt);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
     return excerpt;
   }
 
   Future<void> deleteExcerpt(Matter matter, Excerpt excerpt) async {
+    final stackId = excerpt.stackId;
+    final wasStackRep = stackId != null && excerpt.stackOrder == 0;
+    final wasCollapsed = excerpt.stackCollapsed;
+    final baseX = excerpt.x;
+    final baseY = excerpt.y;
     matter.excerpts.removeWhere((e) => e.id == excerpt.id);
+    if (stackId != null) {
+      final remaining = matter.excerpts
+          .where((e) => e.stackId == stackId)
+          .toList()
+        ..sort((a, b) => a.stackOrder.compareTo(b.stackOrder));
+      if (remaining.length <= 1) {
+        for (final e in remaining) {
+          e.stackId = null;
+          e.stackOrder = 0;
+          e.stackCollapsed = false;
+        }
+      } else {
+        if (wasStackRep && wasCollapsed) {
+          final dx = baseX - remaining.first.x;
+          final dy = baseY - remaining.first.y;
+          for (final e in remaining) {
+            e.x += dx;
+            e.y += dy;
+          }
+        }
+        for (var i = 0; i < remaining.length; i++) {
+          remaining[i].stackOrder = i;
+        }
+      }
+    }
     matter.links.removeWhere((l) => l.fromId == excerpt.id || l.toId == excerpt.id);
     await StorageService.instance.remove(excerpt.imageKey);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -1181,7 +1425,7 @@ class LibraryService extends ChangeNotifier {
     );
     matter.notes.add(note);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
     return note;
   }
@@ -1190,7 +1434,7 @@ class LibraryService extends ChangeNotifier {
     matter.notes.removeWhere((n) => n.id == note.id);
     matter.links.removeWhere((l) => l.fromId == note.id || l.toId == note.id);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -1212,7 +1456,7 @@ class LibraryService extends ChangeNotifier {
       ),
     );
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -1259,7 +1503,7 @@ class LibraryService extends ChangeNotifier {
     matter.strokes.removeWhere((s) => s.docId == null && s.workspaceId == ws);
     matter.links.removeWhere((l) => l.workspaceId == ws);
     matter.updatedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
   }
 
@@ -1449,7 +1693,7 @@ class LibraryService extends ChangeNotifier {
     clone.lastOpenedAt = nowMs();
     _matters.add(clone);
     share.openedAt = nowMs();
-    _scheduleSave();
+    _scheduleSave(matterId: clone.id);
     notifyListeners();
     return clone;
   }
@@ -1536,7 +1780,7 @@ class LibraryService extends ChangeNotifier {
 
     final matter = Matter.fromJson(matterJson);
     _matters.add(matter);
-    _scheduleSave();
+    _scheduleSave(matterId: matter.id);
     notifyListeners();
     return matter;
   }
@@ -1591,7 +1835,7 @@ class LibraryService extends ChangeNotifier {
         authorities: imported.authorities,
       );
       _matters.add(cloned);
-      _scheduleSave();
+      _scheduleSave(matterId: cloned.id);
       notifyListeners();
       return cloned;
     } catch (_) {
@@ -1609,9 +1853,16 @@ class LibraryService extends ChangeNotifier {
         await StorageService.instance.remove(excerpt.imageKey);
       }
       _matters.removeWhere((m) => m.id == matter.id);
+      _dirtyMatterIds.remove(matter.id);
+      await StorageService.instance.remove('$_matterPrefix${matter.id}');
+    }
+    final myNotebooks = _notebooks.where((n) => n.owner == owner).toList();
+    for (final notebook in myNotebooks) {
+      _notebooks.removeWhere((n) => n.id == notebook.id);
+      _dirtyNotebookIds.remove(notebook.id);
+      await StorageService.instance.remove('$_notebookPrefix${notebook.id}');
     }
     _folders.removeWhere((f) => f.owner == owner);
-    _notebooks.removeWhere((n) => n.owner == owner);
     _shares.removeWhere((s) => s.fromEmail == owner || s.toEmail == owner);
     await StorageService.instance.remove('seeded_v3_$owner');
     await flushNow();

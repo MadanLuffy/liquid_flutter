@@ -2,9 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'dart:ui' show PointerDeviceKind;
+import 'dart:ui' show ImageFilter, PointerDeviceKind;
 
 import 'package:file_saver/file_saver.dart';
+import 'package:flutter/gestures.dart' show PointerHoverEvent;
 import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -83,6 +84,11 @@ class _NotebookScreenState extends State<NotebookScreen> {
   PointerDeviceKind? _activePointerKind;
   int _lastStylusUpMs = 0;
   bool _eraseDirty = false;
+  bool _partialEraser = true;
+  final Map<int, Offset> _nbTouchPointers = <int, Offset>{};
+  bool _nbTransforming = false;
+  double _nbLastSpan = 1;
+  Offset _nbLastFocal = Offset.zero;
 
   // Undo/redo snapshots of current notebook pages
   final List<String> _undoStack = [];
@@ -959,11 +965,14 @@ class _NotebookScreenState extends State<NotebookScreen> {
   }
 
   Widget _buildTopBar(Color cover) {
-    return Container(
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: Container(
       height: 50,
       padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
-        color: context.surface,
+        color: context.surface.withValues(alpha: context.isDark ? 0.78 : 0.86),
         border: Border(bottom: BorderSide(color: context.border)),
       ),
       child: SingleChildScrollView(
@@ -1214,6 +1223,8 @@ class _NotebookScreenState extends State<NotebookScreen> {
           ],
         ),
       ),
+        ),
+      ),
     );
   }
 
@@ -1237,10 +1248,14 @@ class _NotebookScreenState extends State<NotebookScreen> {
           ],
         ),
       ),
-      child: Container(
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12.2),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: context.surface,
+          color: context.surface.withValues(alpha: context.isDark ? 0.78 : 0.86),
           borderRadius: BorderRadius.circular(12.2),
         ),
         child: SingleChildScrollView(
@@ -1291,6 +1306,22 @@ class _NotebookScreenState extends State<NotebookScreen> {
                   onChanged: (v) {
                     if (v != null) setState(() => _shapeKind = v);
                   },
+                ),
+              ],
+              if (_tool == PenToolType.eraser) ...[
+                const SizedBox(width: 4),
+                ChoiceChip(
+                  label: const Text('Partial', style: TextStyle(fontSize: 11)),
+                  selected: _partialEraser,
+                  onSelected: (_) => setState(() => _partialEraser = true),
+                  visualDensity: VisualDensity.compact,
+                ),
+                const SizedBox(width: 4),
+                ChoiceChip(
+                  label: const Text('Whole stroke', style: TextStyle(fontSize: 11)),
+                  selected: !_partialEraser,
+                  onSelected: (_) => setState(() => _partialEraser = false),
+                  visualDensity: VisualDensity.compact,
                 ),
               ],
               const SizedBox(width: 6),
@@ -1395,6 +1426,8 @@ class _NotebookScreenState extends State<NotebookScreen> {
           ),
         ),
       ),
+        ),
+      ),
     );
   }
 
@@ -1404,6 +1437,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
       message: tip,
       child: InkWell(
         onTap: () {
+          _inkCtrl.setHover(null);
           setState(() => _tool = type);
           onTap?.call();
         },
@@ -1563,27 +1597,133 @@ class _NotebookScreenState extends State<NotebookScreen> {
       _tool == PenToolType.lasso;
 
   bool _nbEraseAt(Offset pt) {
-    final before = _page.strokes.length + _page.shapes.length;
-    _page.strokes.removeWhere(
-      (s) => s.points.any((p) => (p.offset - pt).distance < 18),
-    );
+    var changed = false;
+    final nextStrokes = <NotebookStroke>[];
+    for (final s in _page.strokes) {
+      final res = eraseNotebookStroke(
+        s,
+        pt,
+        18.0,
+        partial: _partialEraser,
+      );
+      if (res.length != 1 || !identical(res.first, s)) changed = true;
+      nextStrokes.addAll(res);
+    }
+    if (changed) {
+      _page.strokes
+        ..clear()
+        ..addAll(nextStrokes);
+    }
+    final beforeShapes = _page.shapes.length;
     _page.shapes.removeWhere(
       (sh) => (sh.start - pt).distance < 24 || (sh.end - pt).distance < 24,
     );
-    final removed = _page.strokes.length + _page.shapes.length != before;
-    if (removed) _inkRepaint.value++;
-    return removed;
+    if (_page.shapes.length != beforeShapes) changed = true;
+    if (changed) _inkRepaint.value++;
+    return changed;
   }
 
   bool _isStylus(PointerDeviceKind kind) =>
       kind == PointerDeviceKind.stylus ||
       kind == PointerDeviceKind.invertedStylus;
 
+  bool _isTouch(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.touch ||
+      kind == PointerDeviceKind.unknown;
+
   bool get _palmRejectionActive =>
       nowMs() - _lastStylusUpMs < 600;
 
+  ({Offset focal, double span})? _nbTouchMetrics() {
+    if (_nbTouchPointers.length < 2) return null;
+    final pts = _nbTouchPointers.values.take(2).toList();
+    final focal = Offset(
+      (pts[0].dx + pts[1].dx) * 0.5,
+      (pts[0].dy + pts[1].dy) * 0.5,
+    );
+    final span = math.max(1.0, (pts[0] - pts[1]).distance);
+    return (focal: focal, span: span);
+  }
+
+  void _beginNbTransform() {
+    final m = _nbTouchMetrics();
+    if (m == null) return;
+    _nbTransforming = true;
+    _nbLastFocal = m.focal;
+    _nbLastSpan = m.span;
+    _inkCtrl.clearAll();
+    if (_eraseDirty) {
+      _eraseDirty = false;
+      _lib.saveNotebook(nb, notify: false);
+    }
+    _activePointer = null;
+    _activePointerKind = null;
+  }
+
+  void _updateNbTransform() {
+    final m = _nbTouchMetrics();
+    if (m == null) return;
+    final focal = m.focal;
+    final span = m.span;
+    final ratio = span / _nbLastSpan;
+    final panDelta = focal - _nbLastFocal;
+    final oldZoom = _zoom;
+    final newZoom = (oldZoom * ratio).clamp(0.45, 1.8).toDouble();
+    final actualRatio = newZoom / oldZoom;
+
+    void scrollBy(ScrollController ctrl, double delta) {
+      if (!ctrl.hasClients) return;
+      final pos = ctrl.position;
+      final next = (pos.pixels + delta)
+          .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+          .toDouble();
+      ctrl.jumpTo(next);
+    }
+
+    // Pan content with the focal point and keep the page point under the
+    // fingers fixed while scaling.
+    scrollBy(_scrollX, -panDelta.dx + focal.dx * (actualRatio - 1));
+    scrollBy(_scrollY, -panDelta.dy + focal.dy * (actualRatio - 1));
+    if (actualRatio != 1.0) {
+      setState(() => _zoom = newZoom);
+    }
+    _nbLastFocal = focal;
+    _nbLastSpan = span;
+  }
+
+  void _nbPointerHover(PointerHoverEvent e) {
+    if (_nbTransforming) return;
+    Offset? hover;
+    var radius = 9.0;
+    if (_tool == PenToolType.eraser) {
+      hover = e.localPosition / _zoom;
+      radius = 18.0;
+    } else if (_tool == PenToolType.pen ||
+        _tool == PenToolType.pencil ||
+        _tool == PenToolType.marker) {
+      hover = e.localPosition / _zoom;
+      radius = math.max(3.5, _strokeWidth * 0.85);
+    } else if (_tool == PenToolType.highlighter) {
+      hover = e.localPosition / _zoom;
+      radius = math.max(6, math.max(12, _strokeWidth * 3) * 0.5);
+    }
+    _inkCtrl.setHover(hover, radius: radius);
+  }
+
   void _nbPointerDown(PointerDownEvent e) {
     final isStylus = _isStylus(e.kind);
+    final isTouch = _isTouch(e.kind);
+    if (isTouch) {
+      _nbTouchPointers[e.pointer] = e.localPosition;
+      // Two fingers always pan/pinch, even while an ink tool is selected.
+      // While a stylus is actively drawing, extra touches are palm noise.
+      final stylusDrawing =
+          _activePointer != null && _isStylus(_activePointerKind ?? PointerDeviceKind.touch);
+      if (_nbTouchPointers.length >= 2 && !stylusDrawing) {
+        _beginNbTransform();
+        return;
+      }
+    }
     // Reject stray touch/palm events immediately after stylus use or while a
     // stylus stroke is already active.
     if (!isStylus) {
@@ -1602,6 +1742,11 @@ class _NotebookScreenState extends State<NotebookScreen> {
     }
 
     final pt = e.localPosition / _zoom;
+    if (_tool == PenToolType.eraser) {
+      _inkCtrl.setHover(pt, radius: 18.0);
+    } else if (_isInkTool) {
+      _inkCtrl.setHover(pt, radius: math.max(3.5, _strokeWidth * 0.85));
+    }
 
     // Eraser end of stylus always erases.
     if (e.kind == PointerDeviceKind.invertedStylus) {
@@ -1653,14 +1798,23 @@ class _NotebookScreenState extends State<NotebookScreen> {
         width: hl ? math.max(12, _strokeWidth * 3) : _strokeWidth,
         highlighter: hl,
         tip: tip,
+        pressure: normalizedPointerPressure(e),
       );
     }
   }
 
   void _nbPointerMove(PointerMoveEvent e) {
+    if (_isTouch(e.kind) && _nbTouchPointers.containsKey(e.pointer)) {
+      _nbTouchPointers[e.pointer] = e.localPosition;
+      if (_nbTransforming) {
+        _updateNbTransform();
+        return;
+      }
+    }
     if (_activePointer != e.pointer) return;
     final pt = e.localPosition / _zoom;
     if (e.kind == PointerDeviceKind.invertedStylus) {
+      _inkCtrl.setHover(pt, radius: 18.0);
       if (_nbEraseAt(pt)) _eraseDirty = true;
       return;
     }
@@ -1669,15 +1823,27 @@ class _NotebookScreenState extends State<NotebookScreen> {
       return;
     }
     if (_inkCtrl.isDrawing) {
-      _inkCtrl.addPoint(pt, minDistance: 1.2);
+      _inkCtrl.addPoint(
+        pt,
+        minDistance: 0.8,
+        pressure: normalizedPointerPressure(e),
+      );
       return;
     }
     if (_tool == PenToolType.eraser) {
+      _inkCtrl.setHover(pt, radius: 18.0);
       if (_nbEraseAt(pt)) _eraseDirty = true;
     }
   }
 
   void _nbPointerUp(PointerUpEvent e) {
+    if (_isTouch(e.kind)) {
+      _nbTouchPointers.remove(e.pointer);
+      if (_nbTransforming) {
+        if (_nbTouchPointers.length < 2) _nbTransforming = false;
+        return;
+      }
+    }
     if (_activePointer != e.pointer) return;
     if (_isStylus(e.kind)) _lastStylusUpMs = nowMs();
     _activePointer = null;
@@ -1716,12 +1882,19 @@ class _NotebookScreenState extends State<NotebookScreen> {
       return;
     }
     if (_inkCtrl.isDrawing) {
-      final pts = _inkCtrl.takeStroke();
+      final data = _inkCtrl.takeStrokeDetailed();
+      final pts = data.points;
       if (pts.isNotEmpty) {
         _recordUndo();
         _page.strokes.add(
           NotebookStroke(
-            points: pts.map((p) => InkPointData(p)).toList(),
+            points: [
+              for (var i = 0; i < pts.length; i++)
+                InkPointData(
+                  pts[i],
+                  i < data.pressures.length ? data.pressures[i] : 0.6,
+                ),
+            ],
             color: _inkCtrl.color.toARGB32(),
             width: _inkCtrl.width,
             highlighter: _inkCtrl.highlighter,
@@ -1742,11 +1915,18 @@ class _NotebookScreenState extends State<NotebookScreen> {
   }
 
   void _nbPointerCancel(PointerCancelEvent e) {
+    if (_isTouch(e.kind)) {
+      _nbTouchPointers.remove(e.pointer);
+      if (_nbTransforming && _nbTouchPointers.length < 2) {
+        _nbTransforming = false;
+      }
+    }
     if (_activePointer != e.pointer) return;
     if (_isStylus(e.kind)) _lastStylusUpMs = nowMs();
     _activePointer = null;
     _activePointerKind = null;
-    _inkCtrl.clearAll();
+    _inkCtrl.cancelStroke();
+    _inkCtrl.clearShape();
     if (_eraseDirty) {
       _lib.saveNotebook(nb, notify: false);
       _eraseDirty = false;
@@ -1758,12 +1938,15 @@ class _NotebookScreenState extends State<NotebookScreen> {
     final w = _nbPageW * _zoom;
     final h = _nbPageH * _zoom;
 
-    return Listener(
+    return MouseRegion(
+      onExit: (_) => _inkCtrl.setHover(null),
+      child: Listener(
       behavior: HitTestBehavior.opaque,
       onPointerDown: _nbPointerDown,
       onPointerMove: _nbPointerMove,
       onPointerUp: _nbPointerUp,
       onPointerCancel: _nbPointerCancel,
+      onPointerHover: _nbPointerHover,
       child: Container(
         width: w,
         height: h,
@@ -1808,6 +1991,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
                           strokes: _page.strokes,
                           shapes: _page.shapes,
                           cache: _inkCache,
+                          darkBackground: isDarkPaper,
                           repaint: _inkRepaint,
                         ),
                       ),
@@ -1823,6 +2007,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
                         painter: LiveInkPainter(
                           controller: _inkCtrl,
                           squareMarkerCap: true,
+                          multiplyHighlighter: !isDarkPaper,
                         ),
                       ),
                     ),
@@ -1836,6 +2021,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -2095,11 +2281,13 @@ class _NotebookInkPainter extends CustomPainter {
   final List<NotebookStroke> strokes;
   final List<NotebookShape> shapes;
   final InkPathCache cache;
+  final bool darkBackground;
 
   _NotebookInkPainter({
     required this.strokes,
     required this.shapes,
     required this.cache,
+    this.darkBackground = false,
     super.repaint,
   });
 
@@ -2123,19 +2311,43 @@ class _NotebookInkPainter extends CustomPainter {
       );
       return;
     }
+    final pts = s.points.map((p) => p.offset).toList();
+    final pressures = s.points.map((p) => p.pressure).toList();
+    final hasPressure = !s.highlighter &&
+        pressures.any((p) => (p - 0.5).abs() > 0.001);
+    if (hasPressure) {
+      final path = cache.fetch(
+        '${s.id}_taper',
+        () => buildTaperedInkPath(
+          pts,
+          width: s.width,
+          pressures: pressures,
+        ),
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = s.ink.withValues(alpha: alpha)
+          ..style = PaintingStyle.fill,
+      );
+      return;
+    }
     final path = cache.fetch(
       s.id,
-      () => buildSmoothInkPath(s.points.map((p) => p.offset).toList()),
+      () => buildSmoothInkPath(pts),
     );
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = color
-        ..strokeWidth = s.width
-        ..style = PaintingStyle.stroke
-        ..strokeCap = s.tip == 'marker' ? StrokeCap.square : StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = s.width
+      ..style = PaintingStyle.stroke
+      ..strokeCap = (s.tip == 'marker' || s.highlighter)
+          ? StrokeCap.square
+          : StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    if (s.highlighter && !darkBackground) {
+      paint.blendMode = BlendMode.multiply;
+    }
+    canvas.drawPath(path, paint);
   }
 
   void _drawShape(
@@ -2192,6 +2404,7 @@ class _NotebookInkPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _NotebookInkPainter old) =>
       old.cache != cache ||
+      old.darkBackground != darkBackground ||
       !sameNotebookStrokes(old.strokes, strokes) ||
       !sameNotebookShapes(old.shapes, shapes);
 }

@@ -1,11 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:ui' show PointerDeviceKind;
+import 'dart:ui' show ImageFilter, PointerDeviceKind;
 
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, TargetPlatform;
-import 'package:flutter/gestures.dart' show GestureBinding, PointerScrollEvent;
+import 'package:flutter/gestures.dart'
+    show GestureBinding, PointerHoverEvent, PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -15,7 +16,13 @@ import '../services/export_service.dart';
 import '../services/file_pick_helper.dart';
 import '../services/intel_service.dart';
 import '../services/library_service.dart';
+import '../services/ocr_backend_register.dart';
+import '../services/ocr_service.dart';
 import '../services/pdf_service.dart';
+import '../services/pdf_text_extractor.dart';
+import '../services/search_index.dart';
+import '../services/search_service.dart';
+import '../services/storage_service.dart';
 import '../services/theme_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_modals.dart';
@@ -25,18 +32,40 @@ import '../widgets/ink_painting.dart';
 import '../widgets/workspace/case_intel_drawer.dart';
 import '../widgets/workspace/counsel_chat.dart';
 import '../widgets/workspace/export_modals.dart';
+import '../widgets/workspace/link_map_modal.dart';
+import '../widgets/workspace/ocr_queue_panel.dart';
 import '../widgets/workspace/page_editor_modal.dart';
+import '../workspace/document_annotations.dart';
+import '../workspace/excerpt_resize.dart';
+import '../workspace/link_geometry.dart';
+import '../workspace/selection_geometry.dart';
+import '../workspace/workspace_camera.dart';
 
 class _TextSel {
   final String docId;
   final int page;
   final String text;
   final List<double>? rectNorm;
+  final List<List<double>>? lineRects;
+  final List<Offset>? polygon;
   const _TextSel({
     required this.docId,
     required this.page,
     required this.text,
     this.rectNorm,
+    this.lineRects,
+    this.polygon,
+  });
+}
+
+class _PickedText {
+  final String text;
+  final List<double> rectNorm;
+  final List<List<double>> lineRects;
+  const _PickedText({
+    required this.text,
+    required this.rectNorm,
+    this.lineRects = const [],
   });
 }
 
@@ -74,7 +103,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   // Document reader state
   MatterDoc? _activeDoc;
-  MatterDoc? _compareDoc;
+  final List<MatterDoc> _compareDocs = [];
+  final Map<String, ScrollController> _compareScrollCtrls = {};
+  bool _syncCompareScroll = false;
+  bool _syncingScroll = false;
+  int _searchHitIndex = 0;
+  String? _squeezeTag;
   int _activePage = 1;
   String _docTool = 'select'; // 'select' | 'hand' | 'lasso' | 'clip' | 'draw' | 'highlight' | 'erase'
   bool _stylusAutoDraw = true;
@@ -83,6 +117,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   Color _pdfInkColor = const Color(0xFFDC2626);
   final double _pdfInkWidth = 2.6;
   bool _stylusDrawingActive = false;
+  double _docGestureBodyW = 0;
+  double _docGestureBodyH = 0;
+  final Set<String> _textLinesRequested = <String>{};
   final _docScrollLock = ValueNotifier<bool>(false);
   int? _docActivePointer;
   PointerDeviceKind? _docActivePointerKind;
@@ -92,9 +129,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   PointerDeviceKind? _wsActivePointerKind;
   int _wsLastStylusUpMs = 0;
   bool _wsEraseDirty = false;
+  bool _partialEraser = true;
+  double _docZoom = 1.0;
+  final Map<int, Offset> _docTouchPointers = <int, Offset>{};
+  bool _docTransforming = false;
+  double _docLastSpan = 1;
+  Offset _docLastFocal = Offset.zero;
+  final Map<int, Offset> _wsTouchPointers = <int, Offset>{};
+  bool _wsTransforming = false;
+  double _wsLastSpan = 1;
+  Offset _wsLastFocal = Offset.zero;
+  Timer? _pageWarmTimer;
+  final GlobalKey _docViewportKey = GlobalKey();
+  bool _pageSyncScheduled = false;
   bool _viewportChecked = false;
   bool _squeeze = false;
-  final int _squeezeContext = 1;
+  int _squeezeContext = 1;
+  String _squeezeMode = 'all'; // 'all' | 'ink' | 'highlights' | 'notes' | 'search'
   final Set<String> _expandedSqueezeKeys = {};
   bool _showDocIntel = true;
   bool _docIntelExpanded = false;
@@ -125,6 +176,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   Size _wsViewportSize = Size.zero;
   String? _activeTagFilter;
   String? _selectedCardId;
+  String? _stackDropTargetId;
   String? _focusedExcerptId;
   bool _showPointOutFlash = false;
   Timer? _pointOutTimer;
@@ -168,6 +220,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     _showDoc = !widget.isFreehandNotebook;
     _titleCtrl = TextEditingController(text: widget.matter.name);
     _selectionTag = _lib.settings.defaultIssueTag;
+    _docZoom = _lib.settings.pdfZoom;
     if (widget.matter.docs.isNotEmpty) {
       _activeDoc = widget.matter.docs.first;
       final vis = _activeDoc!.visiblePages;
@@ -175,7 +228,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     }
     _refreshIntelCaches();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _lib.touchMatter(widget.matter);
+      if (mounted) {
+        _lib.touchMatter(widget.matter);
+        _schedulePageWarmup();
+      }
     });
     _lib.addListener(_onLibChanged);
   }
@@ -200,12 +256,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   @override
   void dispose() {
     _pointOutTimer?.cancel();
+    _pageWarmTimer?.cancel();
     _lib.removeListener(_onLibChanged);
     unawaited(_lib.flushNow());
     _searchCtrl.dispose();
     _topBarScroll.dispose();
     _titleCtrl.dispose();
     _docScrollCtrl.dispose();
+    for (final c in _compareScrollCtrls.values) {
+      c.dispose();
+    }
+    _compareScrollCtrls.clear();
     _docScrollLock.dispose();
     _docInkCtrl.dispose();
     _wsInkCtrl.dispose();
@@ -226,6 +287,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   void _onLibChanged() {
     if (!mounted) return;
     _refreshIntelCaches();
+    if (!_docTransforming &&
+        (_docZoom - _lib.settings.pdfZoom).abs() > 0.01) {
+      _docZoom = _lib.settings.pdfZoom;
+    }
     setState(() {});
   }
 
@@ -241,6 +306,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     'strokes': widget.matter.strokes.map((s) => s.toJson()).toList(),
     'bookmarks': widget.matter.bookmarks.map((b) => b.toJson()).toList(),
     'docLinks': widget.matter.docLinks.map((d) => d.toJson()).toList(),
+    'docIds': widget.matter.docs.map((d) => d.id).toList(),
+    'docsMeta': {
+      for (final d in widget.matter.docs)
+        d.id: {
+          'pageCount': d.pageCount,
+          'pageOrder': d.pageOrder,
+          'hiddenPages': d.hiddenPages,
+          'pageRotations': {
+            for (final e in d.pageRotations.entries) '${e.key}': e.value,
+          },
+          'pageLabels': d.pageLabels.map((l) => l.toJson()).toList(),
+          'batesPrefix': d.batesPrefix,
+          'batesStart': d.batesStart,
+          'batesDigits': d.batesDigits,
+        },
+    },
   });
 
   void _recordUndo() {
@@ -279,6 +360,47 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         .whereType<Map>()
         .map((d) => DocLink.fromJson(Map<String, dynamic>.from(d)))
         .toList();
+    final rawDocIds = m['docIds'];
+    if (rawDocIds is List) {
+      final keepIds = rawDocIds.whereType<String>().toSet();
+      widget.matter.docs.removeWhere((d) => !keepIds.contains(d.id));
+    }
+    final rawMeta = m['docsMeta'];
+    if (rawMeta is Map) {
+      for (final d in widget.matter.docs) {
+        final meta = rawMeta[d.id];
+        if (meta is! Map) continue;
+        final dm = Map<String, dynamic>.from(meta);
+        d.pageCount = (dm['pageCount'] as num?)?.toInt() ?? d.pageCount;
+        d.pageOrder = ((dm['pageOrder'] as List?) ?? const [])
+            .whereType<num>()
+            .map((e) => e.toInt())
+            .toList();
+        d.hiddenPages = ((dm['hiddenPages'] as List?) ?? const [])
+            .whereType<num>()
+            .map((e) => e.toInt())
+            .toList();
+        final rotRaw = dm['pageRotations'];
+        d.pageRotations = {};
+        if (rotRaw is Map) {
+          for (final e in rotRaw.entries) {
+            final k = int.tryParse('${e.key}');
+            if (k != null && e.value is num) {
+              d.pageRotations[k] = (e.value as num).toInt();
+            }
+          }
+        }
+        d.pageLabels = ((dm['pageLabels'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((l) => PageLabelRange.fromJson(Map<String, dynamic>.from(l)))
+            .toList();
+        d.batesPrefix = dm['batesPrefix'] as String?;
+        d.batesStart = (dm['batesStart'] as num?)?.toInt();
+        d.batesDigits = (dm['batesDigits'] as num?)?.toInt() ?? d.batesDigits;
+      }
+    }
+    _docInkRepaint.value++;
+    _wsInkRepaint.value++;
     _lib.saveMatter(widget.matter);
     _refreshIntelCaches();
   }
@@ -306,38 +428,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     color: Color(0xFF0F172A),
   );
 
-  ({int start, int end})? _findJoinedRange(String joined, String snippet) {
-    final clean = snippet.trim();
-    if (clean.isEmpty || joined.isEmpty) return null;
-    final lowerJoined = joined.toLowerCase();
-    final lowerClean = clean.toLowerCase();
-    final direct = lowerJoined.indexOf(lowerClean);
-    if (direct >= 0) {
-      return (start: direct, end: direct + clean.length);
-    }
-    final words = clean.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
-    if (words.isEmpty) return null;
-    final headCount = math.min(4, words.length);
-    final headPat = words.take(headCount).map(RegExp.escape).join(r'\s+');
-    final headMatch = RegExp(headPat, caseSensitive: false).firstMatch(joined);
-    if (headMatch == null) return null;
-    var end = headMatch.end;
-    if (words.length > headCount) {
-      final tailCount = math.min(3, words.length);
-      final tailPat = words
-          .sublist(words.length - tailCount)
-          .map(RegExp.escape)
-          .join(r'\s+');
-      final tailMatch = RegExp(tailPat, caseSensitive: false)
-          .firstMatch(joined.substring(headMatch.start));
-      if (tailMatch != null) {
-        end = headMatch.start + tailMatch.end;
-      } else {
-        end = math.min(joined.length, headMatch.start + clean.length + 12);
-      }
-    }
-    return (start: headMatch.start, end: end.clamp(headMatch.start, joined.length));
-  }
+  ({int start, int end})? _findJoinedRange(String joined, String snippet) =>
+      findJoinedRange(joined, snippet);
 
   Rect? _measureTypesetExcerptRect(
     BuildContext context,
@@ -391,6 +483,45 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final rawText = doc.pageTexts[page] ?? '';
     if (clean.isEmpty || rawText.isEmpty) {
       return const [0.06, 0.22, 0.88, 0.09];
+    }
+    final pageLines = doc.pageTextLines[page];
+    if (pageLines != null && pageLines.isNotEmpty) {
+      final joined = pageLines.map((l) => l.text.trim()).join(' ');
+      final range = _findJoinedRange(joined, clean);
+      if (range != null) {
+        final q = (((doc.pageRotations[page] ?? 0) ~/ 90) % 4 + 4) % 4;
+        final hits = <Rect>[];
+        var cursor = 0;
+        for (final line in pageLines) {
+          final len = line.text.trim().length;
+          final start = cursor;
+          final end = start + len;
+          cursor = end + 1;
+          if (end <= range.start || start >= range.end) continue;
+          final base = Rect.fromLTWH(
+            line.left,
+            line.top,
+            line.width,
+            line.height,
+          ).inflate(0.004);
+          hits.add(_rotateNormRect(base, q));
+        }
+        if (hits.isNotEmpty) {
+          var minL = 1.0, minT = 1.0, maxR = 0.0, maxB = 0.0;
+          for (final r in hits) {
+            if (r.left < minL) minL = r.left;
+            if (r.top < minT) minT = r.top;
+            if (r.right > maxR) maxR = r.right;
+            if (r.bottom > maxB) maxB = r.bottom;
+          }
+          return [
+            minL.clamp(0.0, 1.0),
+            minT.clamp(0.0, 1.0),
+            (maxR - minL).clamp(0.02, 1.0),
+            (maxB - minT).clamp(0.02, 1.0),
+          ];
+        }
+      }
     }
     final joined = rawText
         .split('\n')
@@ -472,6 +603,102 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       _docScrollCtrl.jumpTo(approxOffset);
       WidgetsBinding.instance.addPostFrameCallback((_) => scrollExact());
     });
+    _schedulePageWarmup();
+  }
+
+  // -------------------------------------------------------------------------
+  // PDF page render cache / adjacent pre-rendering
+  // -------------------------------------------------------------------------
+
+  Future<RenderedPage> _pageFuture(
+    MatterDoc doc,
+    int page,
+    Uint8List rawPdf, {
+    double targetWidth = 1400,
+  }) {
+    final key = '${doc.id}_${page}_${targetWidth.round()}';
+    final hit = _pageRenderCache.remove(key);
+    if (hit != null) {
+      _pageRenderCache[key] = hit; // refresh LRU position
+      return hit;
+    }
+    final future = _pdf.renderPage(
+      doc.id,
+      rawPdf,
+      page,
+      targetWidth: targetWidth,
+    );
+    _pageRenderCache[key] = future;
+    unawaited(
+      future.then<void>(
+        (_) {},
+        onError: (Object _) {
+          if (identical(_pageRenderCache[key], future)) {
+            _pageRenderCache.remove(key);
+          }
+        },
+      ),
+    );
+    while (_pageRenderCache.length > 14) {
+      _pageRenderCache.remove(_pageRenderCache.keys.first);
+    }
+    return future;
+  }
+
+  /// Keeps `_activePage` and the adjacent-page pre-render window in sync with
+  /// continuous scrolling, not just explicit jumps.
+  void _scheduleActivePageSync(MatterDoc doc) {
+    if (_pageSyncScheduled) return;
+    _pageSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pageSyncScheduled = false;
+      if (!mounted) return;
+      final listBox =
+          _docViewportKey.currentContext?.findRenderObject() as RenderBox?;
+      if (listBox == null || !listBox.hasSize) return;
+      final vpCenter = listBox.localToGlobal(
+        Offset(listBox.size.width / 2, listBox.size.height / 2),
+      );
+      final prefix = '${doc.id}_';
+      int? bestPage;
+      var bestDist = double.infinity;
+      _pageKeys.forEach((k, gk) {
+        if (!k.startsWith(prefix)) return;
+        final box = gk.currentContext?.findRenderObject() as RenderBox?;
+        if (box == null || !box.hasSize) return;
+        final c = box.localToGlobal(
+          Offset(box.size.width / 2, box.size.height / 2),
+        );
+        final d = (c.dy - vpCenter.dy).abs();
+        if (d < bestDist) {
+          bestDist = d;
+          bestPage = int.tryParse(k.substring(prefix.length));
+        }
+      });
+      if (bestPage != null && bestPage != _activePage) {
+        setState(() => _activePage = bestPage!);
+        _schedulePageWarmup();
+      }
+    });
+  }
+
+  void _schedulePageWarmup() {
+    _pageWarmTimer?.cancel();
+    _pageWarmTimer = Timer(const Duration(milliseconds: 280), () {
+      if (!mounted) return;
+      final doc = _activeDoc;
+      if (doc == null) return;
+      final rawPdf = _lib.pdfBytesFor(doc);
+      if (rawPdf == null || rawPdf.isEmpty) return;
+      final vis = doc.visiblePages;
+      final idx = vis.indexOf(_activePage);
+      if (idx < 0) return;
+      for (final delta in const [1, 2, -1]) {
+        final i = idx + delta;
+        if (i < 0 || i >= vis.length) continue;
+        unawaited(_pageFuture(doc, vis[i], rawPdf).then<void>((_) {}, onError: (_) {}));
+      }
+    });
   }
 
   Future<void> _pickAndImportPdfs() async {
@@ -491,6 +718,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         if (doc != null) {
           firstImported ??= doc;
           importedCount++;
+          // Auto-queue pages with no extracted text for OCR.
+          OcrService.instance.enqueueEmptyPages(widget.matter, doc);
         }
       }
       if (firstImported != null && mounted) {
@@ -556,12 +785,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     _refreshIntelCaches();
   }
 
-  Offset _canvasCenterForNewCard(double w, double h) {
-    final size = _wsViewportSize;
-    if (size.width <= 0 || size.height <= 0) return Offset(120, 120);
-    final world = (Offset(size.width / 2, size.height / 2) - _wsPan) / _wsZoom;
-    return Offset(world.dx - w / 2, world.dy - h / 2);
-  }
+  WorkspaceCamera get _wsCamera => WorkspaceCamera(pan: _wsPan, zoom: _wsZoom);
+
+  Offset _canvasCenterForNewCard(double w, double h) =>
+      _wsCamera.centerForCard(_wsViewportSize, w, h);
 
   Future<void> _createNote({
     bool isFrame = false,
@@ -603,7 +830,83 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     await _createNote(text: 'Video clip reference', videoUrl: url.trim());
   }
 
-  Future<void> _createCardFromSelection(_TextSel sel) async {
+  int get _maxReaderPanes {
+    final w = MediaQuery.sizeOf(context).width;
+    if (w < 640) return 1;
+    if (w < 1100) return 3;
+    return 5;
+  }
+
+  void _openCompareDoc(MatterDoc doc) {
+    final maxExtra = math.max(0, _maxReaderPanes - 1);
+    if (maxExtra == 0) {
+      setState(() => _activeDoc = doc);
+      return;
+    }
+    setState(() {
+      if (_compareDocs.any((d) => d.id == doc.id)) return;
+      if (_compareDocs.length >= maxExtra) {
+        _compareDocs.removeAt(0);
+      }
+      _compareDocs.add(doc);
+      _showDoc = true;
+    });
+  }
+
+  ScrollController _compareScrollFor(String docId) =>
+      _compareScrollCtrls.putIfAbsent(docId, ScrollController.new);
+
+  void _mirrorScroll(ScrollController source, {required bool sourceIsMain}) {
+    if (!_syncCompareScroll || _syncingScroll || !source.hasClients) return;
+    _syncingScroll = true;
+    try {
+      final pos = source.position;
+      final frac = pos.maxScrollExtent > 0
+          ? (pos.pixels / pos.maxScrollExtent).clamp(0.0, 1.0)
+          : 0.0;
+      if (!sourceIsMain && _docScrollCtrl.hasClients) {
+        final mp = _docScrollCtrl.position;
+        _docScrollCtrl.jumpTo(
+          (mp.maxScrollExtent * frac).clamp(mp.minScrollExtent, mp.maxScrollExtent),
+        );
+      }
+      for (final ctrl in _compareScrollCtrls.values) {
+        if (identical(ctrl, source) || !ctrl.hasClients) continue;
+        final cp = ctrl.position;
+        ctrl.jumpTo(
+          (cp.maxScrollExtent * frac).clamp(cp.minScrollExtent, cp.maxScrollExtent),
+        );
+      }
+    } finally {
+      _syncingScroll = false;
+    }
+  }
+
+  void _persistSqueezeState() {
+    final doc = _activeDoc;
+    if (doc == null) return;
+    doc.squeeze = {
+      'enabled': _squeeze,
+      'mode': _squeezeMode,
+      'context': _squeezeContext,
+      if (_squeezeTag != null) 'tag': _squeezeTag,
+    };
+    _lib.saveMatter(widget.matter, notify: false);
+  }
+
+  void _closeCompareAt(int index) {
+    if (index < 0 || index >= _compareDocs.length) return;
+    setState(() {
+      final removed = _compareDocs.removeAt(index);
+      final ctrl = _compareScrollCtrls.remove(removed.id);
+      ctrl?.dispose();
+    });
+  }
+
+  Future<void> _createCardFromSelection(
+    _TextSel sel, {
+    Offset? dropWorldPosition,
+  }) async {
     final doc = widget.matter.docs.where((d) => d.id == sel.docId).firstOrNull;
     if (doc == null) return;
     _recordUndo();
@@ -638,6 +941,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       color: AppTheme.tagSpec(_selectionTag).color.toARGB32(),
       rectNorm: sel.rectNorm,
     );
+    if (dropWorldPosition != null) {
+      excerpt.x = dropWorldPosition.dx;
+      excerpt.y = dropWorldPosition.dy;
+    }
+    if (sel.polygon != null && sel.polygon!.length >= 3) {
+      excerpt.shape = 'polygon';
+      excerpt.polygon = sel.polygon;
+    }
+    await _lib.saveMatter(widget.matter);
     _refreshIntelCaches();
     setState(() {
       _pendingSelection = null;
@@ -656,13 +968,26 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   Future<void> _highlightSelection(_TextSel sel) async {
     _recordUndo();
+    final rectNorm = sel.rectNorm ?? const [0.08, 0.25, 0.84, 0.05];
+    final doc = widget.matter.docs.where((d) => d.id == sel.docId).firstOrNull;
+    List<List<double>>? rects;
+    if (sel.lineRects != null && sel.lineRects!.isNotEmpty) {
+      rects = [for (final r in sel.lineRects!) List<double>.of(r)];
+    } else if (doc != null) {
+      final computed = lineRectsForNormRect(
+        doc.pageTextLines[sel.page],
+        rectNorm,
+      );
+      if (computed.length > 1) rects = computed;
+    }
     widget.matter.highlights.add(
       PdfHighlight(
         id: newId('hl_'),
         docId: sel.docId,
         page: sel.page,
         text: sel.text,
-        rectNorm: sel.rectNorm ?? const [0.08, 0.25, 0.84, 0.05],
+        rectNorm: rectNorm,
+        rects: rects,
         tag: _selectionTag,
         color: _selectionColor,
       ),
@@ -670,6 +995,53 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     await _lib.saveMatter(widget.matter);
     setState(() => _pendingSelection = null);
     if (mounted) showAppToast(context, 'Highlight saved.');
+  }
+
+  Future<void> _resizeExcerptEdge(
+    Excerpt e,
+    ExcerptEdge edge,
+    int delta,
+  ) async {
+    final doc = widget.matter.docs.where((d) => d.id == e.docId).firstOrNull;
+    if (doc == null) return;
+    final res = resizeExcerptByLines(
+      pageLines: doc.pageTextLines[e.page],
+      currentRectNorm: e.rectNorm,
+      edge: edge,
+      delta: delta,
+    );
+    if (res == null) {
+      if (mounted) {
+        showAppToast(context, 'No more lines to ${delta > 0 ? "add" : "trim"} on this page.');
+      }
+      return;
+    }
+    _recordUndo();
+    e.extractedText = res.text;
+    e.rectNorm = res.rectNorm;
+    final rawPdf = _lib.pdfBytesFor(doc);
+    if (rawPdf != null && rawPdf.isNotEmpty) {
+      try {
+        final rendered = await _pdf.renderPage(
+          doc.id,
+          rawPdf,
+          e.page,
+          targetWidth: 1500,
+        );
+        final r = Rect.fromLTWH(
+          res.rectNorm[0].clamp(0.0, 0.98),
+          res.rectNorm[1].clamp(0.0, 0.98),
+          res.rectNorm[2].clamp(0.02, 1.0),
+          res.rectNorm[3].clamp(0.02, 1.0),
+        );
+        final crop = await _pdf.cropPng(rendered.bytes, r);
+        if (crop.isNotEmpty) {
+          await StorageService.instance.setBytes(e.imageKey, crop);
+        }
+      } catch (_) {}
+    }
+    await _lib.saveMatter(widget.matter);
+    if (mounted) setState(() {});
   }
 
   Future<void> _linkSelectionAcrossDocs(_TextSel sel) async {
@@ -728,6 +1100,76 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           run: _pickAndImportPdfs,
         ),
         PaletteCommand(
+          id: 'ocr_queue',
+          label: 'Open OCR Queue (scanned PDFs)',
+          icon: Icons.document_scanner_outlined,
+          run: () {
+            registerDefaultOcrBackend();
+            showOcrQueuePanel(
+              context,
+              matter: widget.matter,
+              activeDoc: _activeDoc,
+              renderPagePng: (docId, page) async {
+                final d =
+                    widget.matter.docs.where((x) => x.id == docId).firstOrNull;
+                if (d == null) return null;
+                final raw = _lib.pdfBytesFor(d);
+                if (raw == null || raw.isEmpty) return null;
+                final rendered = await _pdf.renderPage(
+                  d.id,
+                  raw,
+                  page,
+                  targetWidth: 1600,
+                );
+                return rendered.bytes;
+              },
+              onPageResult: (docId, page, result) {
+                final d =
+                    widget.matter.docs.where((x) => x.id == docId).firstOrNull;
+                if (d == null) return;
+                d.pageTexts[page] = result.text;
+                if (result.lines.isNotEmpty) {
+                  d.pageTextLines[page] = result.lines;
+                }
+                SearchService.instance.invalidateMatter(widget.matter.id);
+                _lib.saveMatter(widget.matter);
+              },
+            );
+          },
+        ),
+        PaletteCommand(
+          id: 'link_map',
+          label: 'Open Link Map (all anchors & connections)',
+          icon: Icons.hub_outlined,
+          run: () => showLinkMapModal(
+            context,
+            matter: widget.matter,
+            onJumpCard: (cardId) {
+              setState(() {
+                _showWorkspace = true;
+                _workspaceView = 'canvas';
+                _selectedCardId = cardId;
+              });
+            },
+            onJumpDoc: (docId, page) => _jumpToDocPage(docId, page),
+            onRenameLink: (link, nextLabel) {
+              _recordUndo();
+              link.label = nextLabel;
+              _lib.saveMatter(widget.matter);
+            },
+            onDeleteLink: (link) {
+              _recordUndo();
+              widget.matter.links.removeWhere((l) => l.id == link.id);
+              _lib.saveMatter(widget.matter);
+            },
+            onDeleteDocLink: (link) {
+              _recordUndo();
+              widget.matter.docLinks.removeWhere((d) => d.id == link.id);
+              _lib.saveMatter(widget.matter);
+            },
+          ),
+        ),
+        PaletteCommand(
           id: 'case_intel',
           label: 'Open Case Command Center',
           icon: Icons.balance_outlined,
@@ -754,6 +1196,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               context,
               matter: widget.matter,
               doc: _activeDoc!,
+              onBeforeEdit: _recordUndo,
               onUpdated: () => setState(() {}),
             ),
           ),
@@ -819,6 +1262,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             _fitWorkspaceToContent,
         const SingleActivator(LogicalKeyboardKey.digit0, meta: true):
             _fitWorkspaceToContent,
+        const SingleActivator(LogicalKeyboardKey.escape): _clearTransientState,
       },
       child: Focus(
         autofocus: true,
@@ -1125,14 +1569,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         final titleMax = tight ? 140.0 : (compact ? 190.0 : 260.0);
         final searchWidth = tight ? 168.0 : (compact ? 210.0 : 250.0);
 
-        return Container(
+        return ClipRect(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
           height: 56,
           padding: EdgeInsets.symmetric(
             horizontal: tight ? 6 : (compact ? 8 : 12),
             vertical: 6,
           ),
           decoration: BoxDecoration(
-            color: context.surface,
+            color: context.surface.withValues(alpha: context.isDark ? 0.78 : 0.86),
             border: Border(bottom: BorderSide(color: context.border)),
           ),
           child: Listener(
@@ -1557,6 +2004,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               context,
                               matter: widget.matter,
                               doc: doc,
+                              onBeforeEdit: _recordUndo,
                               onUpdated: () => setState(() {}),
                             ),
                             icon: const Icon(Icons.grid_view_rounded, size: 17),
@@ -1778,6 +2226,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               ),
             ),
           ),
+            ),
+          ),
         );
       },
     );
@@ -1845,15 +2295,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   // -------------------------------------------------------------------------
 
   Widget _buildSearchDropdown(double availWidth) {
-    final q = _searchQuery.trim().toLowerCase();
-    final cardHits = <({String label, String sub, VoidCallback onTap})>[];
+    final rawQ = _searchQuery.trim();
+    final qLower = rawQ.toLowerCase();
+    final docResult = SearchService.instance.searchMatter(
+      widget.matter,
+      rawQ,
+      limit: 60,
+    );
+    final docById = {for (final d in widget.matter.docs) d.id: d};
+
+    final cardHits = <({
+      String label,
+      String sub,
+      List<SearchMark> marks,
+      VoidCallback onTap,
+    })>[];
 
     for (final e in widget.matter.excerpts) {
-      if (e.displayText.toLowerCase().contains(q) ||
-          e.docName.toLowerCase().contains(q)) {
+      if (e.displayText.toLowerCase().contains(qLower) ||
+          e.docName.toLowerCase().contains(qLower)) {
+        final txt = e.displayText.isEmpty ? e.docName : e.displayText;
+        final snip = makeSnippet(txt, findSearchMatches(txt, rawQ));
         cardHits.add((
-          label: e.displayText.isEmpty ? e.docName : e.displayText,
+          label: snip.snippet,
           sub: 'Card · ${e.docName} p. ${e.page}',
+          marks: snip.marks,
           onTap: () {
             _jumpToDocPage(e.docId, e.page, focusCardId: e.id);
             setState(() {
@@ -1865,27 +2331,49 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       }
     }
 
-    for (final d in widget.matter.docs) {
-      for (final entry in d.pageTexts.entries) {
-        final idx = entry.value.toLowerCase().indexOf(q);
-        if (idx >= 0) {
-          final start = math.max(0, idx - 24);
-          final end = math.min(entry.value.length, idx + 80);
-          cardHits.add((
-            label:
-                '...${entry.value.substring(start, end).replaceAll('\n', ' ')}...',
-            sub: 'Text · ${d.name} p. ${entry.key}',
-            onTap: () {
-              _jumpToDocPage(d.id, entry.key);
-              setState(() {
-                _searchCtrl.clear();
-                _searchQuery = '';
-              });
-            },
-          ));
-          if (cardHits.length >= 16) break;
+    for (final hit in docResult.hits) {
+      final doc = docById[hit.documentId];
+      final docName = doc?.shortName ?? doc?.name ?? 'Document';
+      cardHits.add((
+        label: hit.snippet,
+        sub: '$docName · p. ${hit.page} · ${hit.hits} hit${hit.hits == 1 ? '' : 's'}',
+        marks: hit.marks,
+        onTap: () {
+          _jumpToDocPage(hit.documentId, hit.page);
+          setState(() {
+            _searchCtrl.clear();
+            _searchQuery = '';
+          });
+        },
+      ));
+    }
+
+    TextSpan buildHighlighted(String text, List<SearchMark> marks) {
+      if (marks.isEmpty) return TextSpan(text: text);
+      final spans = <TextSpan>[];
+      var cursor = 0;
+      for (final m in marks) {
+        if (m.start < cursor || m.start >= text.length) continue;
+        final end = math.min(m.end, text.length);
+        if (m.start > cursor) {
+          spans.add(TextSpan(text: text.substring(cursor, m.start)));
         }
+        spans.add(
+          TextSpan(
+            text: text.substring(m.start, end),
+            style: TextStyle(
+              backgroundColor: AppTheme.brand.withValues(alpha: 0.22),
+              fontWeight: FontWeight.w700,
+              color: context.textPrimary,
+            ),
+          ),
+        );
+        cursor = end;
       }
+      if (cursor < text.length) {
+        spans.add(TextSpan(text: text.substring(cursor)));
+      }
+      return TextSpan(children: spans);
     }
 
     final narrow = availWidth < 640;
@@ -1898,43 +2386,155 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         borderRadius: BorderRadius.circular(12),
         color: context.surface,
         child: Container(
-          width: narrow ? null : 400,
-          constraints: const BoxConstraints(maxHeight: 340),
+          width: narrow ? null : 460,
+          constraints: const BoxConstraints(maxHeight: 390),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(12),
             border: Border.all(color: context.border),
           ),
-          child: cardHits.isEmpty
-              ? Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Text(
-                    'No matches for "$_searchQuery"',
-                    style: TextStyle(color: context.textSoft),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: context.surface2,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(12),
                   ),
-                )
-              : ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: cardHits.length,
-                  separatorBuilder: (_, _) =>
-                      Divider(height: 1, color: context.border),
-                  itemBuilder: (_, i) {
-                    final h = cardHits[i];
-                    return ListTile(
-                      dense: true,
-                      onTap: h.onTap,
-                      title: Text(
-                        h.label,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12.5),
-                      ),
-                      subtitle: Text(
-                        h.sub,
-                        style: TextStyle(fontSize: 11, color: context.accent),
-                      ),
-                    );
-                  },
+                  border: Border(bottom: BorderSide(color: context.border)),
                 ),
+                child: Row(
+                  children: [
+                    Icon(
+                      docResult.advanced
+                          ? Icons.filter_alt_outlined
+                          : Icons.search_rounded,
+                      size: 13,
+                      color: context.textMuted,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        docResult.pages > 0
+                            ? '${docResult.total} hit${docResult.total == 1 ? '' : 's'} · ${docResult.pages} page${docResult.pages == 1 ? '' : 's'} · ${docResult.ms} ms${docResult.advanced ? ' (query)' : ''}'
+                            : 'Try "exact phrase", AND, OR, NOT, w/5, prefix*',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: context.textMuted,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (_activeDoc != null && docResult.pages > 0) ...[
+                      IconButton(
+                        tooltip: 'Previous hit',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 15,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 24, minHeight: 24),
+                        onPressed: cardHits.isEmpty
+                            ? null
+                            : () {
+                                setState(() {
+                                  _searchHitIndex =
+                                      (_searchHitIndex - 1 + cardHits.length) %
+                                          cardHits.length;
+                                });
+                                final h = cardHits[_searchHitIndex];
+                                h.onTap();
+                              },
+                        icon: const Icon(Icons.keyboard_arrow_up_rounded),
+                      ),
+                      IconButton(
+                        tooltip: 'Next hit',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 15,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 24, minHeight: 24),
+                        onPressed: cardHits.isEmpty
+                            ? null
+                            : () {
+                                setState(() {
+                                  _searchHitIndex =
+                                      (_searchHitIndex + 1) % cardHits.length;
+                                });
+                                final h = cardHits[_searchHitIndex];
+                                h.onTap();
+                              },
+                        icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                      ),
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _squeeze = true;
+                            _squeezeMode = 'search';
+                          });
+                          _persistSqueezeState();
+                        },
+                        child: const Text(
+                          'Squeeze hits',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              Flexible(
+                child: cardHits.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(
+                          'No matches for "$_searchQuery"',
+                          style: TextStyle(color: context.textSoft),
+                        ),
+                      )
+                    : ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: cardHits.length,
+                        separatorBuilder: (_, _) =>
+                            Divider(height: 1, color: context.border),
+                        itemBuilder: (_, i) {
+                          final h = cardHits[i];
+                          return ListTile(
+                            dense: true,
+                            onTap: h.onTap,
+                            title: RichText(
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              text: TextSpan(
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: context.textPrimary,
+                                  height: 1.35,
+                                ),
+                                children: [buildHighlighted(h.label, h.marks)],
+                              ),
+                            ),
+                            subtitle: Text(
+                              h.sub,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: context.accent,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2161,7 +2761,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       _activeDoc = dA;
                       _activePage = dl.pageA;
                     }
-                    _compareDoc = dB;
+                    if (dB != null && !_compareDocs.any((x) => x.id == dB.id)) {
+                      _compareDocs.add(dB);
+                    }
                     _showDoc = true;
                   });
                 },
@@ -2331,7 +2933,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               ),
               onSelected: (v) async {
                 if (v == 'compare') {
-                  setState(() => _compareDoc = d);
+                  _openCompareDoc(d);
                 } else if (v == 'rename') {
                   final next = await promptText(
                     context,
@@ -2432,15 +3034,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 Row(
                   children: [
                     Expanded(child: _buildSingleReader(doc, isCompare: false)),
-                    if (_compareDoc != null) ...[
+                    for (var ci = 0; ci < _compareDocs.length; ci++) ...[
                       Container(
                         width: 2,
                         color: AppTheme.brand.withValues(alpha: 0.4),
                       ),
                       Expanded(
                         child: _buildSingleReader(
-                          _compareDoc!,
+                          _compareDocs[ci],
                           isCompare: true,
+                          compareIndex: ci,
                         ),
                       ),
                     ],
@@ -2459,20 +3062,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               right: 16,
               bottom: 14,
               child: Center(
-                child: Material(
-                  elevation: 8,
-                  borderRadius: BorderRadius.circular(999),
-                  color: context.surface,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: context.border),
-                    ),
-                    child: SingleChildScrollView(
+                child: _frostedPanel(
+                  radius: 999,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -2575,7 +3171,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   ),
                 ),
               ),
-            ),
 
           // Floating SelectionToolbar when text, circle, or marquee captured
           if (_pendingSelection != null)
@@ -2726,7 +3321,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     );
   }
 
-  Widget _buildSingleReader(MatterDoc doc, {required bool isCompare}) {
+  Widget _buildSingleReader(
+    MatterDoc doc, {
+    required bool isCompare,
+    int compareIndex = 0,
+  }) {
     if (doc.kind == 'web') {
       return ListView(
         padding: const EdgeInsets.fromLTRB(58, 20, 20, 40),
@@ -2747,7 +3346,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       const Pill('COMPARE'),
                       const Spacer(),
                       IconButton(
-                        onPressed: () => setState(() => _compareDoc = null),
+                        onPressed: () => _closeCompareAt(compareIndex),
                         icon: const Icon(Icons.close_rounded, size: 15),
                       ),
                     ],
@@ -2823,11 +3422,107 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   ),
                 ),
                 IconButton(
+                  tooltip: _syncCompareScroll
+                      ? 'Disable linked scrolling'
+                      : 'Enable linked scrolling',
                   visualDensity: VisualDensity.compact,
-                  onPressed: () => setState(() => _compareDoc = null),
+                  onPressed: () => setState(
+                    () => _syncCompareScroll = !_syncCompareScroll,
+                  ),
+                  icon: Icon(
+                    Icons.sync_rounded,
+                    size: 15,
+                    color: _syncCompareScroll ? AppTheme.brand : null,
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _closeCompareAt(compareIndex),
                   icon: const Icon(Icons.close_rounded, size: 15),
                 ),
               ],
+            ),
+          ),
+        if (!isCompare && _squeeze)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: AppTheme.brandSoft.withValues(alpha: 0.45),
+              border: Border(bottom: BorderSide(color: context.border)),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.compress_rounded,
+                    size: 14,
+                    color: AppTheme.brand,
+                  ),
+                  const SizedBox(width: 6),
+                  for (final m in const [
+                    ('all', 'All'),
+                    ('highlights', 'Highlights'),
+                    ('ink', 'Ink'),
+                    ('notes', 'Notes'),
+                    ('tag', 'Tag'),
+                    ('search', 'Search'),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 5),
+                      child: ChoiceChip(
+                        label: Text(
+                          m.$2,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        selected: _squeezeMode == m.$1,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onSelected: (_) {
+                          setState(() {
+                            _squeezeMode = m.$1;
+                            if (m.$1 == 'tag') {
+                              _squeezeTag ??= _selectionTag;
+                            }
+                          });
+                          _persistSqueezeState();
+                        },
+                      ),
+                    ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Context:',
+                    style: TextStyle(fontSize: 11, color: context.textMuted),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 15,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                    onPressed: _squeezeContext > 0
+                        ? () => setState(() => _squeezeContext--)
+                        : null,
+                    icon: const Icon(Icons.remove_circle_outline_rounded),
+                  ),
+                  Text(
+                    '±$_squeezeContext',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 15,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                    onPressed: _squeezeContext < 3
+                        ? () => setState(() => _squeezeContext++)
+                        : null,
+                    icon: const Icon(Icons.add_circle_outline_rounded),
+                  ),
+                ],
+              ),
             ),
           ),
         Expanded(
@@ -2849,12 +3544,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 _docScrollCtrl.jumpTo(next);
               });
             },
-            child: Scrollbar(
-              controller: isCompare ? null : _docScrollCtrl,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (n) {
+                if (n is ScrollUpdateNotification ||
+                    n is ScrollEndNotification) {
+                  if (!isCompare) {
+                    _scheduleActivePageSync(doc);
+                    _mirrorScroll(_docScrollCtrl, sourceIsMain: true);
+                  } else {
+                    _mirrorScroll(
+                      _compareScrollFor(doc.id),
+                      sourceIsMain: false,
+                    );
+                  }
+                }
+                return false;
+              },
+              child: Scrollbar(
+              controller: isCompare ? _compareScrollFor(doc.id) : _docScrollCtrl,
               child: ValueListenableBuilder<bool>(
                 valueListenable: _docScrollLock,
                 builder: (ctx, scrollLocked, _) => ListView.builder(
-                  controller: isCompare ? null : _docScrollCtrl,
+                  key: isCompare ? null : _docViewportKey,
+                  controller:
+                      isCompare ? _compareScrollFor(doc.id) : _docScrollCtrl,
                   physics:
                       ((_docTool == 'select' || _docTool == 'hand') &&
                           !_stylusDrawingActive &&
@@ -2878,6 +3591,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 ),
               ),
             ),
+            ),
           ),
         ),
       ],
@@ -2892,14 +3606,43 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       return [for (final p in vis) (page: p, squeezedPages: null)];
     }
     final marked = <int>{};
-    for (final e in widget.matter.excerpts) {
-      if (e.docId == doc.id) marked.add(e.page);
+    if (_squeezeMode == 'all' || _squeezeMode == 'notes') {
+      for (final e in widget.matter.excerpts) {
+        if (e.docId == doc.id) marked.add(e.page);
+      }
+      for (final b in widget.matter.bookmarks) {
+        if (b.docId == doc.id) marked.add(b.page);
+      }
     }
-    for (final h in widget.matter.highlights) {
-      if (h.docId == doc.id) marked.add(h.page);
+    if (_squeezeMode == 'all' || _squeezeMode == 'highlights') {
+      for (final h in widget.matter.highlights) {
+        if (h.docId == doc.id) marked.add(h.page);
+      }
     }
-    for (final b in widget.matter.bookmarks) {
-      if (b.docId == doc.id) marked.add(b.page);
+    if (_squeezeMode == 'all' || _squeezeMode == 'ink') {
+      for (final s in widget.matter.strokes) {
+        if (s.docId == doc.id && s.page != null) marked.add(s.page!);
+      }
+    }
+    if (_squeezeMode == 'tag' && _squeezeTag != null) {
+      for (final e in widget.matter.excerpts) {
+        if (e.docId == doc.id && (e.tag == _squeezeTag || e.tags.contains(_squeezeTag))) {
+          marked.add(e.page);
+        }
+      }
+      for (final h in widget.matter.highlights) {
+        if (h.docId == doc.id && h.tag == _squeezeTag) marked.add(h.page);
+      }
+    }
+    if (_squeezeMode == 'search' && _searchQuery.trim().length >= 2) {
+      final res = SearchService.instance.searchMatter(
+        widget.matter,
+        _searchQuery,
+        documentId: doc.id,
+        limit: 200,
+      );
+      final pages = res.byDocument[doc.id];
+      if (pages != null) marked.addAll(pages);
     }
     if (marked.isEmpty) marked.add(vis.firstOrNull ?? 1);
 
@@ -2990,47 +3733,413 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     );
   }
 
-  String _pickTextForNormRect(MatterDoc doc, int page, Rect rectNorm) {
-    final raw = (doc.pageTexts[page] ?? '').trim();
-    if (raw.isEmpty) {
-      return '${doc.shortName ?? doc.name}, p. $page (circled region)';
+  String _joinedPageText(String pageText) => pageText
+      .split('\n')
+      .map((l) => l.startsWith('## ') ? l.substring(3).toUpperCase() : l)
+      .join('\n\n');
+
+  Size? _pageBodySizeFor(MatterDoc doc, int page) {
+    final direct =
+        _pageBodyKeys['${doc.id}_$page']?.currentContext?.findRenderObject()
+            as RenderBox?;
+    final box = direct ??
+        _pageBodyKeys['cmp_${doc.id}_$page']?.currentContext
+                ?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    return box.size;
+  }
+
+  Offset _unrotateNormPoint(Offset p, int q) => unrotateNormPoint(p, q);
+
+  Rect _rotateNormRect(Rect r, int q) => rotateNormRect(r, q);
+
+  Rect _unrotateNormRect(Rect r, int q) => unrotateNormRect(r, q);
+
+  Rect _boundsOfPoints(Iterable<Offset> pts) => boundsOfNormPoints(pts);
+
+  ({List<Rect> rects, List<String> texts}) _typesetLineBoxes(
+    String pageText,
+    double pageW,
+    double pageH,
+  ) {
+    final empty = (rects: const <Rect>[], texts: const <String>[]);
+    if (pageText.trim().isEmpty || pageW <= 20 || pageH <= 20) {
+      return empty;
     }
-    final lines = raw
+    final joined = _joinedPageText(pageText);
+    final tp = TextPainter(
+      text: TextSpan(text: joined, style: _docTypesetStyle),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: math.max(120.0, pageW - 88.0));
+    final metrics = tp.computeLineMetrics();
+    final out = <Rect>[];
+    final texts = <String>[];
+    var y = 34.0;
+    for (final lm in metrics) {
+      final midY = y + lm.height * 0.5;
+      final pos = tp.getPositionForOffset(Offset(1.0, midY));
+      final range = tp.getLineBoundary(pos);
+      final lineText = range.start >= 0 && range.end > range.start
+          ? joined.substring(range.start, range.end).trim()
+          : '';
+      final left = (44.0 + lm.left) / pageW;
+      final top = (34.0 + y) / pageH;
+      final width = lm.width / pageW;
+      final height = lm.height / pageH;
+      if (lineText.isNotEmpty && width > 0 && height > 0) {
+        out.add(
+          Rect.fromLTWH(
+            left.clamp(0.0, 1.0),
+            top.clamp(0.0, 1.0),
+            width.clamp(0.0, 1.0 - left.clamp(0.0, 1.0)),
+            height.clamp(0.0, 1.0 - top.clamp(0.0, 1.0)),
+          ),
+        );
+        texts.add(lineText);
+      }
+      y += lm.height;
+    }
+    return (rects: out, texts: texts);
+  }
+
+  /// Builds approximate normalized line boxes from paragraph text when no
+  /// PDF line geometry exists. Wraps each paragraph by estimated visual lines
+  /// so vertical selection still lands on the correct paragraph.
+  List<DocTextLine> _syntheticTextLines(String pageText) {
+    final rawParagraphs = pageText
         .split('\n')
         .map((l) => l.startsWith('## ') ? l.substring(3).trim() : l.trim())
         .where((l) => l.isNotEmpty)
         .toList();
-    if (lines.isEmpty) return '${doc.shortName ?? doc.name}, p. $page';
-    // Map vertical selection [top..bottom] proportionally across lines inside readable body area (~0.06..0.94)
-    final topFrac = ((rectNorm.top - 0.06) / 0.88).clamp(0.0, 0.99);
-    final botFrac = ((rectNorm.bottom - 0.06) / 0.88).clamp(topFrac, 1.0);
-    final startIdx = (topFrac * lines.length).floor().clamp(
-      0,
-      lines.length - 1,
-    );
-    final endIdx = (botFrac * lines.length).ceil().clamp(
-      startIdx + 1,
-      lines.length,
-    );
-    return lines.sublist(startIdx, endIdx).join(' ');
+    if (rawParagraphs.isEmpty) return const [];
+    const topBody = 0.05;
+    const bodyHeight = 0.9;
+    const leftBody = 0.06;
+    const bodyWidth = 0.88;
+    const charsPerLine = 64;
+    final chunks = <String>[];
+    for (final para in rawParagraphs) {
+      final text = para.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (text.isEmpty) continue;
+      if (text.length <= charsPerLine) {
+        chunks.add(text);
+        continue;
+      }
+      var start = 0;
+      while (start < text.length) {
+        var end = math.min(text.length, start + charsPerLine);
+        if (end < text.length) {
+          final sp = text.lastIndexOf(' ', end);
+          if (sp > start + charsPerLine ~/ 2) end = sp;
+        }
+        final chunk = text.substring(start, end).trim();
+        if (chunk.isNotEmpty) chunks.add(chunk);
+        start = end;
+        while (start < text.length && text[start] == ' ') {
+          start++;
+        }
+      }
+    }
+    if (chunks.isEmpty) return const [];
+    final lineH = bodyHeight / chunks.length;
+    final out = <DocTextLine>[];
+    for (var i = 0; i < chunks.length; i++) {
+      final text = chunks[i];
+      out.add(
+        DocTextLine(
+          text: text,
+          left: leftBody,
+          top: topBody + i * lineH,
+          width: bodyWidth,
+          height: lineH * 0.9,
+        ),
+      );
+    }
+    return out;
   }
 
-  bool _isClosedLoop(List<Offset> pts) {
-    if (pts.length < 10) return false;
-    var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
-    for (final p in pts) {
-      if (p.dx < minX) minX = p.dx;
-      if (p.dx > maxX) maxX = p.dx;
-      if (p.dy < minY) minY = p.dy;
-      if (p.dy > maxY) maxY = p.dy;
+  List<DocTextLine> _textLinesForSelection(MatterDoc doc, int page) {
+    final pageText = doc.pageTexts[page] ?? '';
+    final rawPdf = _lib.pdfBytesFor(doc);
+    final hasPdf = rawPdf != null &&
+        rawPdf.isNotEmpty &&
+        doc.kind != 'web' &&
+        !_docTextLayerMode;
+    if (!hasPdf) {
+      final box = _pageBodySizeFor(doc, page);
+      if (box != null) {
+        final q = (((doc.pageRotations[page] ?? 0) ~/ 90) % 4 + 4) % 4;
+        final baseW = q.isOdd ? box.height : box.width;
+        final baseH = q.isOdd ? box.width : box.height;
+        final laid = _typesetLineBoxes(pageText, baseW, baseH);
+        if (laid.rects.isNotEmpty && laid.texts.length == laid.rects.length) {
+          return [
+            for (var i = 0; i < laid.rects.length; i++)
+              DocTextLine(
+                text: laid.texts[i],
+                left: laid.rects[i].left,
+                top: laid.rects[i].top,
+                width: laid.rects[i].width,
+                height: laid.rects[i].height,
+              ),
+          ];
+        }
+      }
+      return _syntheticTextLines(pageText);
     }
-    final diag = (maxX - minX) + (maxY - minY);
-    final endDist = (pts.first - pts.last).distance;
-    return diag > 0.14 &&
-        (maxX - minX) > 0.06 &&
-        (maxY - minY) > 0.025 &&
-        endDist < 0.14;
+    final stored = doc.pageTextLines[page];
+    if (stored != null && stored.isNotEmpty) return stored;
+    return _syntheticTextLines(pageText);
   }
+
+  bool _pointInPolygon(List<Offset> poly, Offset p) {
+    var inside = false;
+    for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      final a = poly[i];
+      final b = poly[j];
+      final crosses = ((a.dy > p.dy) != (b.dy > p.dy)) &&
+          (p.dx <
+              (b.dx - a.dx) * (p.dy - a.dy) / ((b.dy - a.dy) == 0 ? 1e-9 : (b.dy - a.dy)) +
+                  a.dx);
+      if (crosses) inside = !inside;
+    }
+    return inside;
+  }
+
+  bool _inSelectionShape(Offset p, List<Offset>? poly) {
+    if (poly != null && poly.length >= 3) return _pointInPolygon(poly, p);
+    return true;
+  }
+
+  _PickedText _pickTextForSelection(
+    MatterDoc doc,
+    int page,
+    Rect rectNorm, {
+    List<Offset>? polygon,
+  }) {
+    final q = (((doc.pageRotations[page] ?? 0) ~/ 90) % 4 + 4) % 4;
+    final basePoly = polygon != null && polygon.length >= 3
+        ? polygon.map((p) => _unrotateNormPoint(p, q)).toList()
+        : null;
+    final baseRect = basePoly != null
+        ? _boundsOfPoints(basePoly)
+        : (q == 0 ? rectNorm : _unrotateNormRect(rectNorm, q));
+    final lines = _textLinesForSelection(doc, page)
+        .where((l) => l.width > 0 && l.height > 0 && l.text.trim().isNotEmpty)
+        .toList();
+    if (lines.isEmpty) {
+      final r = rectNorm;
+      return _PickedText(
+        text: '${doc.shortName ?? doc.name}, p. $page (circled region)',
+        rectNorm: [r.left, r.top, r.width, r.height],
+      );
+    }
+
+    // Grid samples inside the marked selection region.
+    final selectionPoints = <Offset>[];
+    const selCols = 7;
+    const selRows = 5;
+    for (var ry = 0; ry < selRows; ry++) {
+      for (var rx = 0; rx < selCols; rx++) {
+        final p = Offset(
+          baseRect.left + baseRect.width * ((rx + 0.5) / selCols),
+          baseRect.top + baseRect.height * ((ry + 0.5) / selRows),
+        );
+        if (_inSelectionShape(p, basePoly)) selectionPoints.add(p);
+      }
+    }
+    if (selectionPoints.length < 4) {
+      selectionPoints.add(baseRect.center);
+      if (basePoly != null) {
+        for (var i = 0; i < basePoly.length; i += math.max(1, basePoly.length ~/ 8)) {
+          selectionPoints.add(basePoly[i]);
+        }
+      }
+      if (selectionPoints.length < 2) {
+        selectionPoints
+          ..add(baseRect.topLeft)
+          ..add(baseRect.bottomRight)
+          ..add(baseRect.topRight)
+          ..add(baseRect.bottomLeft);
+      }
+    }
+
+    final selected = <DocTextLine>[];
+    const lineCols = 5;
+    const lineRows = 3;
+    for (final line in lines) {
+      final lr = line.rect;
+      if (lr.right < baseRect.left ||
+          lr.left > baseRect.right ||
+          lr.bottom < baseRect.top ||
+          lr.top > baseRect.bottom) {
+        continue;
+      }
+      var lineInside = 0;
+      for (var ry = 0; ry < lineRows; ry++) {
+        for (var rx = 0; rx < lineCols; rx++) {
+          final p = Offset(
+            lr.left + lr.width * ((rx + 0.5) / lineCols),
+            lr.top + lr.height * ((ry + 0.5) / lineRows),
+          );
+          if (basePoly == null) {
+            if (baseRect.inflate(0.004).contains(p)) lineInside++;
+          } else if (_pointInPolygon(basePoly, p)) {
+            lineInside++;
+          }
+        }
+      }
+      final lineFrac = lineInside / (lineCols * lineRows);
+      final expanded = lr.inflate(0.0015);
+      var selInsideLine = 0;
+      for (final p in selectionPoints) {
+        if (expanded.contains(p)) selInsideLine++;
+      }
+      final selFrac = selInsideLine / selectionPoints.length;
+      if (lineFrac >= 0.34 || selFrac >= 0.30) {
+        selected.add(line);
+      }
+    }
+
+    if (selected.isEmpty) {
+      // Be forgiving for small circles drawn tightly around a few words.
+      final center = basePoly != null
+          ? Offset(
+              basePoly.fold<double>(0, (s, p) => s + p.dx) / basePoly.length,
+              basePoly.fold<double>(0, (s, p) => s + p.dy) / basePoly.length,
+            )
+          : baseRect.center;
+      DocTextLine? nearest;
+      var nearestDist = double.infinity;
+      for (final line in lines) {
+        final r = line.rect;
+        final dx = center.dx < r.left
+            ? r.left - center.dx
+            : center.dx > r.right
+                ? center.dx - r.right
+                : 0.0;
+        final dy = center.dy < r.top
+            ? r.top - center.dy
+            : center.dy > r.bottom
+                ? center.dy - r.bottom
+                : 0.0;
+        final d = math.sqrt(dx * dx + dy * dy);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearest = line;
+        }
+      }
+      if (nearest != null && nearestDist <= 0.07) {
+        selected.add(nearest);
+      }
+    }
+
+    if (selected.isEmpty) {
+      final r = rectNorm;
+      return _PickedText(
+        text: '${doc.shortName ?? doc.name}, p. $page (circled region)',
+        rectNorm: [r.left, r.top, r.width, r.height],
+      );
+    }
+
+    selected.sort((a, b) {
+      final dy = a.top - b.top;
+      if (dy.abs() > math.max(a.height, b.height) * 0.5) return dy < 0 ? -1 : 1;
+      return a.left.compareTo(b.left);
+    });
+    final texts = selected
+        .map((l) => l.text.trim())
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final pickedText = texts.join(' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+
+    final visibleLineRects = <Rect>[];
+    for (final line in selected) {
+      final norm = Rect.fromLTWH(line.left, line.top, line.width, line.height);
+      final padded = Rect.fromLTRB(
+        (norm.left - 0.004).clamp(0.0, 1.0),
+        (norm.top - 0.004).clamp(0.0, 1.0),
+        (norm.right + 0.004).clamp(0.0, 1.0),
+        (norm.bottom + 0.004).clamp(0.0, 1.0),
+      );
+      visibleLineRects.add(_rotateNormRect(padded, q));
+    }
+    final union = _boundsOfPoints(
+      visibleLineRects.expand((r) => [r.topLeft, r.bottomRight]),
+    );
+    return _PickedText(
+      text: pickedText.isEmpty
+          ? '${doc.shortName ?? doc.name}, p. $page'
+          : pickedText,
+      rectNorm: [union.left, union.top, union.width, union.height],
+      lineRects: [
+        for (final r in visibleLineRects) [r.left, r.top, r.width, r.height],
+      ],
+    );
+  }
+
+  void _setPendingSelectionDoc(
+    _PickedText picked,
+    MatterDoc doc,
+    int page, {
+    List<Offset>? polygon,
+  }) {
+    setState(() {
+      _pendingSelection = _TextSel(
+        docId: doc.id,
+        page: page,
+        text: picked.text,
+        rectNorm: picked.rectNorm,
+        lineRects: picked.lineRects.isEmpty ? null : picked.lineRects,
+        polygon: polygon,
+      );
+    });
+  }
+
+  /// Lazily extracts PDF line geometry once per document for saved/older docs
+  /// that only carry plain page text.
+  void _ensureDocTextLines(MatterDoc doc) {
+    if (_textLinesRequested.contains(doc.id)) return;
+    _textLinesRequested.add(doc.id);
+    if (doc.kind == 'web') return;
+    final bytes = _lib.pdfBytesFor(doc);
+    if (bytes == null || bytes.isEmpty) return;
+    final textPages = doc.pageTexts.keys
+        .where((p) => (doc.pageTexts[p] ?? '').trim().isNotEmpty)
+        .toList();
+    if (textPages.isEmpty) return;
+    final missing =
+        textPages.any((p) => (doc.pageTextLines[p] ?? const []).isEmpty);
+    if (!missing) return;
+    unawaited(() async {
+      try {
+        final data = await extractPdfTextData(bytes);
+        if (!mounted) return;
+        if (data.lines.isEmpty) return;
+        var changed = false;
+        for (final e in data.lines.entries) {
+          if ((doc.pageTextLines[e.key] ?? const []).isEmpty) {
+            doc.pageTextLines[e.key] = e.value;
+            changed = true;
+          }
+        }
+        for (final e in data.texts.entries) {
+          if ((doc.pageTexts[e.key] ?? '').trim().isEmpty) {
+            doc.pageTexts[e.key] = e.value;
+            changed = true;
+          }
+        }
+        if (changed && mounted) {
+          unawaited(_lib.saveMatter(widget.matter, notify: false));
+          setState(() {});
+        }
+      } catch (_) {
+      }
+    }());
+  }
+
+  bool _isClosedLoop(List<Offset> pts) => isClosedNormLoop(pts);
 
   bool _eraseDocInkAt(
     MatterDoc doc,
@@ -3039,23 +4148,158 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     bool persist = true,
     bool notify = true,
   }) {
-    final before = widget.matter.strokes.length;
-    widget.matter.strokes.removeWhere(
-      (s) =>
-          s.docId == doc.id &&
-          s.page == page &&
-          s.points.any((pt) => (pt - norm).distance < 0.045),
+    final result = eraseDocumentAnnotationsAt(
+      strokes: widget.matter.strokes,
+      highlights: widget.matter.highlights,
+      docLinks: widget.matter.docLinks,
+      docId: doc.id,
+      page: page,
+      norm: norm,
+      partialInk: _partialEraser,
+      eraseHighlights: true,
+      eraseLinks: true,
     );
-    final removed = widget.matter.strokes.length != before;
-    if (removed) {
+    if (result.changed) {
       if (persist) _lib.saveMatter(widget.matter);
-      if (notify) {
+      if (notify || result.highlightsChanged || result.linksChanged) {
         setState(() {});
       } else {
         _docInkRepaint.value++;
       }
     }
-    return removed;
+    return result.changed;
+  }
+
+  // -------------------------------------------------------------------------
+  // Two-finger pan / pinch-zoom on the document pane (works in draw mode)
+  // -------------------------------------------------------------------------
+
+  ({Offset focal, double span})? _docTouchMetrics() {
+    if (_docTouchPointers.length < 2) return null;
+    final pts = _docTouchPointers.values.take(2).toList();
+    final focal = Offset(
+      (pts[0].dx + pts[1].dx) * 0.5,
+      (pts[0].dy + pts[1].dy) * 0.5,
+    );
+    final span = math.max(1.0, (pts[0] - pts[1]).distance);
+    return (focal: focal, span: span);
+  }
+
+  void _beginDocTransform() {
+    final m = _docTouchMetrics();
+    if (m == null) return;
+    _docTransforming = true;
+    _docLastFocal = m.focal;
+    _docLastSpan = m.span;
+    _docInkCtrl.clearAll();
+    if (_docEraseDirty) {
+      _docEraseDirty = false;
+      _lib.saveMatter(widget.matter, notify: false);
+    }
+    _marqueePage = null;
+    _lassoPage = null;
+    _pdfDrawingPage = null;
+    _pdfDrawingDocId = null;
+    _stylusDrawingActive = false;
+    _docScrollLock.value = false;
+    _docActivePointer = null;
+    _docActivePointerKind = null;
+  }
+
+  void _updateDocTransform() {
+    final m = _docTouchMetrics();
+    if (m == null) return;
+    final focal = m.focal;
+    final span = m.span;
+    final ratio = span / _docLastSpan;
+    final panDelta = focal - _docLastFocal;
+    final oldZoom = _docZoom;
+    final newZoom = (oldZoom * ratio).clamp(0.6, 1.8).toDouble();
+    final actualRatio = newZoom / oldZoom;
+
+    if (_docScrollCtrl.hasClients) {
+      final pos = _docScrollCtrl.position;
+      final next = (pos.pixels - panDelta.dy + focal.dy * (actualRatio - 1))
+          .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+          .toDouble();
+      _docScrollCtrl.jumpTo(next);
+    }
+    if (actualRatio != 1.0) {
+      setState(() => _docZoom = newZoom);
+    }
+    _docLastFocal = focal;
+    _docLastSpan = span;
+  }
+
+  void _endDocTransform() {
+    _docTransforming = false;
+    if ((_lib.settings.pdfZoom - _docZoom).abs() > 0.005) {
+      unawaited(_lib.updateSettings((s) => s.pdfZoom = _docZoom));
+    }
+  }
+
+  void _docPanePointerDown(PointerDownEvent e) {
+    if (!_isTouch(e.kind)) return;
+    if (_docActivePointer != null &&
+        _isStylus(_docActivePointerKind ?? PointerDeviceKind.touch)) {
+      return; // palm/extra touch while stylus is down
+    }
+    _docTouchPointers[e.pointer] = e.position;
+    if (_docTouchPointers.length >= 2) _beginDocTransform();
+  }
+
+  void _docPanePointerMove(PointerMoveEvent e) {
+    if (!_isTouch(e.kind)) return;
+    if (!_docTouchPointers.containsKey(e.pointer)) return;
+    _docTouchPointers[e.pointer] = e.position;
+    if (_docTransforming) _updateDocTransform();
+  }
+
+  void _docPanePointerEnd(PointerEvent e) {
+    if (!_isTouch(e.kind)) return;
+    _docTouchPointers.remove(e.pointer);
+    if (_docTransforming && _docTouchPointers.length < 2) {
+      _endDocTransform();
+    }
+  }
+
+  bool _isTouch(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.touch || kind == PointerDeviceKind.unknown;
+
+  void _docPointerHover(
+    PointerHoverEvent e,
+    MatterDoc doc,
+    int page,
+    String keyStr,
+    double w,
+  ) {
+    if (_docTransforming) return;
+    final tool = _docTool;
+    double? radius;
+    if (tool == 'erase') {
+      radius = _docHoverRadiusFor('erase', w);
+    } else if (tool == 'draw' || tool == 'highlight') {
+      radius = _docHoverRadiusFor(
+        'draw',
+        w,
+        highlighter: tool == 'highlight' || _pdfInkHighlighter,
+      );
+    }
+    if (radius == null) {
+      _docInkCtrl.setHover(null);
+      return;
+    }
+    final norm = _normForPage(keyStr, e.localPosition, w);
+    _docInkCtrl.targetDocId = doc.id;
+    _docInkCtrl.targetPage = page;
+    _docInkCtrl.setHover(norm, radius: radius);
+  }
+
+  double? _docHoverRadiusFor(String tool, double w, {bool highlighter = false}) {
+    if (tool == 'erase') return 0.045 * w;
+    if (highlighter) return 6.5;
+    if (tool == 'draw') return math.max(2.4, _pdfInkWidth * 0.85);
+    return null;
   }
 
   // -------------------------------------------------------------------------
@@ -3076,6 +4320,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     bool hasPdf,
   ) {
     final isStylus = _isStylus(e.kind);
+    if (_isTouch(e.kind)) {
+      _docPanePointerDown(e);
+      if (_docTransforming) return;
+    }
     if (!isStylus) {
       if (_docActivePointer != null) return;
       final isDrawTool =
@@ -3093,7 +4341,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       return;
     }
 
-    final norm = _normForPage(bodyKeyStr, e.localPosition, w);
+    final bodyBox =
+        _pageBodyKeys[bodyKeyStr]?.currentContext?.findRenderObject()
+            as RenderBox?;
+    if (bodyBox != null &&
+        bodyBox.hasSize &&
+        bodyBox.size.width > 10 &&
+        bodyBox.size.height > 10) {
+      _docGestureBodyW = bodyBox.size.width;
+      _docGestureBodyH = bodyBox.size.height;
+    } else {
+      _docGestureBodyW = w;
+      _docGestureBodyH = math.max(400.0, w * 1.28);
+    }
+    final norm = Offset(
+      (e.localPosition.dx / _docGestureBodyW).clamp(0.0, 1.0),
+      (e.localPosition.dy / _docGestureBodyH).clamp(0.0, 1.0),
+    );
     if (e.kind == PointerDeviceKind.invertedStylus) {
       _docActivePointer = e.pointer;
       _docActivePointerKind = e.kind;
@@ -3112,24 +4376,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       return;
     }
     if (e.kind == PointerDeviceKind.stylus &&
-        _stylusAutoDraw &&
-        (_docTool == 'select' || _docTool == 'hand')) {
+        (_docTool == 'select' ||
+            _docTool == 'hand' ||
+            _docTool == 'lasso')) {
+      // Pen marks text with a clean selection lasso — never leaves ink loops
+      // on the page and picks the real laid-out lines on release.
       _docActivePointer = e.pointer;
       _docActivePointerKind = e.kind;
-      final hl = _pdfInkHighlighter;
       _stylusDrawingActive = true;
       _docScrollLock.value = true;
       _activePage = page;
-      _pdfDrawingPage = page;
-      _pdfDrawingDocId = doc.id;
-      _docInkCtrl.beginStroke(
-        norm,
-        color: _pdfInkColor,
-        width: hl ? 12.0 : _pdfInkWidth,
-        highlighter: hl,
-        docId: doc.id,
-        page: page,
-      );
+      _lassoPage = page;
+      _docInkCtrl.beginLasso(norm, docId: doc.id, page: page);
+      _ensureDocTextLines(doc);
       return;
     }
     if (!interactiveOverlay) return;
@@ -3165,6 +4424,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         highlighter: hl,
         docId: doc.id,
         page: page,
+        pressure: normalizedPointerPressure(e),
       );
       return;
     }
@@ -3193,44 +4453,66 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     double w,
     bool interactiveOverlay,
   ) {
+    if (_isTouch(e.kind)) {
+      _docPanePointerMove(e);
+      if (_docTransforming) return;
+    }
     if (_docActivePointer != e.pointer) return;
-    final norm = _normForPage(bodyKeyStr, e.localPosition, w);
+    final double gw = _docGestureBodyW > 10 ? _docGestureBodyW : w;
+    final double gh = _docGestureBodyH > 10
+        ? _docGestureBodyH
+        : math.max(400.0, w * 1.28);
+    final norm = Offset(
+      (e.localPosition.dx / gw).clamp(0.0, 1.0),
+      (e.localPosition.dy / gh).clamp(0.0, 1.0),
+    );
     if (e.kind == PointerDeviceKind.invertedStylus) {
+      _docInkCtrl.setHover(norm, radius: 0.045 * gw);
       if (_eraseDocInkAt(doc, page, norm, persist: false, notify: false)) {
         _docEraseDirty = true;
       }
       return;
     }
-    if (_stylusDrawingActive && e.kind == PointerDeviceKind.stylus) {
-      if (_pdfDrawingPage == page && _pdfDrawingDocId == doc.id) {
-        _docInkCtrl.addPoint(norm, minDistance: 0.0005);
-      }
+    if (_lassoPage == page && _docInkCtrl.lassoPoints.isNotEmpty) {
+      _docInkCtrl.addLassoPoint(norm, minDistance: 0.0011);
       return;
     }
     if (_marqueePage == page && _docInkCtrl.marqueeStart != null) {
       _docInkCtrl.updateMarquee(norm);
       return;
     }
-    if (_lassoPage == page && _docInkCtrl.lassoPoints.isNotEmpty) {
-      _docInkCtrl.addLassoPoint(norm, minDistance: 0.0008);
-      return;
-    }
     if (_pdfDrawingPage == page &&
         _pdfDrawingDocId == doc.id &&
         _docInkCtrl.isDrawing) {
-      _docInkCtrl.addPoint(norm, minDistance: 0.0005);
+      _docInkCtrl.addPoint(
+        norm,
+        minDistance: 0.0005,
+        pressure: normalizedPointerPressure(e),
+      );
       return;
     }
-    if (interactiveOverlay && _docTool == 'erase') {
-      if (_eraseDocInkAt(doc, page, norm, persist: false, notify: false)) {
+    if (_docTool == 'erase') {
+      _docInkCtrl.setHover(norm, radius: 0.045 * gw);
+      if (interactiveOverlay &&
+          _eraseDocInkAt(doc, page, norm, persist: false, notify: false)) {
         _docEraseDirty = true;
       }
     }
   }
 
   void _docPointerUp(PointerUpEvent e, MatterDoc doc, int page) {
+    var wasTransforming = false;
+    if (_isTouch(e.kind)) {
+      wasTransforming = _docTransforming;
+      _docPanePointerEnd(e);
+      if (wasTransforming) return;
+    }
     if (_docActivePointer != e.pointer) return;
-    if (_isStylus(e.kind)) _docLastStylusUpMs = nowMs();
+    if (_isStylus(e.kind)) {
+      _docLastStylusUpMs = nowMs();
+      _stylusDrawingActive = false;
+      _docScrollLock.value = false;
+    }
     _docActivePointer = null;
     _docActivePointerKind = null;
 
@@ -3240,58 +4522,35 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         _lib.saveMatter(widget.matter, notify: false);
         _docEraseDirty = false;
       }
-      _stylusDrawingActive = false;
-      _docScrollLock.value = false;
       return;
     }
 
-    if (_stylusDrawingActive && e.kind == PointerDeviceKind.stylus) {
-      final pts = _docInkCtrl.takeStroke();
-      _TextSel? sel;
-      CanvasStroke? committed;
-      if (_pdfDrawingPage == page &&
-          _pdfDrawingDocId == doc.id &&
-          pts.isNotEmpty) {
-        if (pts.length >= 6 && _isClosedLoop(pts)) {
-          var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
-          for (final p in pts) {
-            if (p.dx < minX) minX = p.dx;
-            if (p.dx > maxX) maxX = p.dx;
-            if (p.dy < minY) minY = p.dy;
-            if (p.dy > maxY) maxY = p.dy;
-          }
-          final r = Rect.fromLTRB(minX, minY, maxX, maxY);
-          sel = _TextSel(
-            docId: doc.id,
-            page: page,
-            text: _pickTextForNormRect(doc, page, r),
-            rectNorm: [r.left, r.top, r.width, r.height],
+    if (_lassoPage == page) {
+      final pts = _docInkCtrl.takeLasso();
+      _lassoPage = null;
+      _PickedText? picked;
+      List<Offset>? closedPoly;
+      if (pts.length >= 2) {
+        final r = _boundsOfPoints(pts);
+        if (r.width > 0.008 || r.height > 0.006) {
+          final closed = _isClosedLoop(pts);
+          if (closed) closedPoly = pts;
+          final padded = Rect.fromLTRB(
+            (r.left - 0.006).clamp(0.0, 1.0),
+            (r.top - 0.006).clamp(0.0, 1.0),
+            (r.right + 0.006).clamp(0.0, 1.0),
+            (r.bottom + 0.006).clamp(0.0, 1.0),
           );
-        } else {
-          _recordUndo();
-          committed = CanvasStroke(
-            points: pts,
-            color: _docInkCtrl.color.toARGB32(),
-            width: _docInkCtrl.width,
-            highlighter: _docInkCtrl.highlighter,
-            docId: doc.id,
-            page: page,
+          picked = _pickTextForSelection(
+            doc,
+            page,
+            padded,
+            polygon: closedPoly,
           );
         }
       }
-      if (_pdfDrawingDocId == doc.id) {
-        _pdfDrawingPage = null;
-        _pdfDrawingDocId = null;
-      }
-      _stylusDrawingActive = false;
-      _docScrollLock.value = false;
-      if (committed != null) {
-        widget.matter.strokes.add(committed);
-        _docInkRepaint.value++;
-        _lib.saveMatter(widget.matter, notify: false);
-      }
-      if (sel != null) {
-        setState(() => _pendingSelection = sel);
+      if (picked != null) {
+        _setPendingSelectionDoc(picked, doc, page, polygon: closedPoly);
       }
       return;
     }
@@ -3300,66 +4559,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       final start = _docInkCtrl.marqueeStart;
       final end = _docInkCtrl.marqueeEnd;
       _docInkCtrl.clearMarquee();
-      _TextSel? sel;
+      _marqueePage = null;
+      _PickedText? picked;
       if (start != null && end != null) {
         final r = Rect.fromPoints(start, end);
-        if (r.width > 0.025 && r.height > 0.012) {
-          sel = _TextSel(
-            docId: doc.id,
-            page: page,
-            text: _pickTextForNormRect(doc, page, r),
-            rectNorm: [r.left, r.top, r.width, r.height],
-          );
+        if (r.width > 0.008 || r.height > 0.006) {
+          picked = _pickTextForSelection(doc, page, r);
         }
       }
-      _marqueePage = null;
-      if (sel != null) {
-        setState(() => _pendingSelection = sel);
-      }
-      return;
-    }
-
-    if (_lassoPage == page) {
-      final pts = _docInkCtrl.takeLasso();
-      _TextSel? sel;
-      if (pts.length >= 4) {
-        var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
-        for (final p in pts) {
-          if (p.dx < minX) minX = p.dx;
-          if (p.dx > maxX) maxX = p.dx;
-          if (p.dy < minY) minY = p.dy;
-          if (p.dy > maxY) maxY = p.dy;
-        }
-        final r = Rect.fromLTRB(minX, minY, maxX, maxY);
-        if (r.width > 0.025 || r.height > 0.015) {
-          final padded = Rect.fromLTRB(
-            (r.left - 0.005).clamp(0.0, 1.0),
-            (r.top - 0.005).clamp(0.0, 1.0),
-            (r.right + 0.005).clamp(0.0, 1.0),
-            (r.bottom + 0.005).clamp(0.0, 1.0),
-          );
-          sel = _TextSel(
-            docId: doc.id,
-            page: page,
-            text: _pickTextForNormRect(doc, page, padded),
-            rectNorm: [
-              padded.left,
-              padded.top,
-              padded.width,
-              padded.height,
-            ],
-          );
-        }
-      }
-      _lassoPage = null;
-      if (sel != null) {
-        setState(() => _pendingSelection = sel);
-      }
+      if (picked != null) _setPendingSelectionDoc(picked, doc, page);
       return;
     }
 
     if (_pdfDrawingPage == page && _pdfDrawingDocId == doc.id) {
-      final pts = _docInkCtrl.takeStroke();
+      final data = _docInkCtrl.takeStrokeDetailed();
+      final pts = data.points;
       _pdfDrawingPage = null;
       _pdfDrawingDocId = null;
       if (pts.isNotEmpty) {
@@ -3367,6 +4581,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         widget.matter.strokes.add(
           CanvasStroke(
             points: pts,
+            pressures: data.pressures,
             color: _docInkCtrl.color.toARGB32(),
             width: _docInkCtrl.width,
             highlighter: _docInkCtrl.highlighter,
@@ -3388,6 +4603,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   }
 
   void _docPointerCancel(PointerCancelEvent e, MatterDoc doc, int page) {
+    if (_isTouch(e.kind)) {
+      final wasTransforming = _docTransforming;
+      _docPanePointerEnd(e);
+      if (wasTransforming) return;
+    }
     if (_docActivePointer != e.pointer) return;
     if (_isStylus(e.kind)) _docLastStylusUpMs = nowMs();
     _docActivePointer = null;
@@ -3408,6 +4628,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   }
 
   Widget _buildPageCard(MatterDoc doc, int page, {required bool isCompare}) {
+    if (!_textLinesRequested.contains(doc.id) && doc.kind != 'web') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _ensureDocTextLines(doc);
+      });
+    }
     final key = isCompare
         ? null
         : _pageKeys.putIfAbsent('${doc.id}_$page', () => GlobalKey());
@@ -3436,7 +4661,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       margin: const EdgeInsets.only(bottom: 16),
       child: Center(
         child: SizedBox(
-          width: (680 * _lib.settings.pdfZoom)
+          width: (680 * _docZoom)
               .clamp(220.0, maxPageW < 680 ? maxPageW : 1100.0),
           child: ColorFiltered(
             colorFilter: night
@@ -3592,7 +4817,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               hasPdf &&
                               !_docTextLayerMode);
 
-                      return Listener(
+                      return MouseRegion(
+                        onExit: (_) {
+                          if (_docInkCtrl.targetDocId == doc.id &&
+                              _docInkCtrl.targetPage == page) {
+                            _docInkCtrl.setHover(null);
+                          }
+                        },
+                        child: Listener(
                         behavior: HitTestBehavior.opaque,
                         onPointerDown: (e) => _docPointerDown(
                           e,
@@ -3614,6 +4846,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         onPointerUp: (e) => _docPointerUp(e, doc, page),
                         onPointerCancel: (e) =>
                             _docPointerCancel(e, doc, page),
+                        onPointerHover: (e) => _docPointerHover(
+                          e,
+                          doc,
+                          page,
+                          bodyKeyStr,
+                          w,
+                        ),
                         child: GestureDetector(
                           key: bodyKey,
                           behavior: interactiveOverlay
@@ -3629,20 +4868,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                   quarterTurns: (rot ~/ 90) % 4,
                                   child: (hasPdf && !_docTextLayerMode)
                                       ? FutureBuilder<RenderedPage>(
-                                          future: _pageRenderCache.putIfAbsent(
-                                            '${doc.id}_$page',
-                                            () => _pdf.renderPage(
-                                              doc.id,
-                                              rawPdf,
-                                              page,
-                                              targetWidth: 1400,
-                                            ),
+                                          future: _pageFuture(
+                                            doc,
+                                            page,
+                                            rawPdf,
                                           ),
                                           builder: (c, snap) {
                                             if (snap.hasData) {
                                               return Image.memory(
                                                 snap.data!.bytes,
                                                 fit: BoxFit.fitWidth,
+                                                gaplessPlayback: true,
                                               );
                                             }
                                             return _buildTypesetPage(
@@ -3662,21 +4898,35 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                 ),
                               ),
 
-                              // Highlight boxes
+                              // Highlight boxes (per-line rects when available)
                               for (final h in pageHighlights)
-                                Positioned.fill(
-                                  child: FractionallySizedBox(
-                                    alignment: Alignment.topLeft,
-                                    widthFactor: 1,
-                                    heightFactor: 1,
+                                for (final hr in h.effectiveRects)
+                                  Positioned.fill(
                                     child: IgnorePointer(
                                       child: CustomPaint(
                                         painter: _RectOverlayPainter(
-                                          h.rect,
+                                          hr,
                                           colorFromInt(h.color)
                                               .withValues(alpha: 0.28),
                                           stroke: false,
                                         ),
+                                      ),
+                                    ),
+                                  ),
+
+                              // Pending text selection overlay (actual marked lines)
+                              if (_pendingSelection != null &&
+                                  _pendingSelection!.docId == doc.id &&
+                                  _pendingSelection!.page == page &&
+                                  ((_pendingSelection!.lineRects?.isNotEmpty ??
+                                          false) ||
+                                      _pendingSelection!.rectNorm != null))
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: CustomPaint(
+                                      painter: _TextSelectionPainter(
+                                        lineRects: _pendingSelection!.lineRects,
+                                        rectNorm: _pendingSelection!.rectNorm,
                                       ),
                                     ),
                                   ),
@@ -3917,6 +5167,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                         docId: doc.id,
                                         page: page,
                                         cache: _docInkCache,
+                                        darkBackground: night,
                                         repaint: _docInkRepaint,
                                       ),
                                     ),
@@ -3933,6 +5184,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                         controller: _docInkCtrl,
                                         normalized: true,
                                         squareHighlighterCap: true,
+                                        multiplyHighlighter: !night,
                                         targetDocId: doc.id,
                                         targetPage: page,
                                       ),
@@ -3943,6 +5195,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             ],
                           ),
                         ),
+                      ),
                       );
                     },
                   ),
@@ -3993,23 +5246,50 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     );
   }
 
-  Widget _buildDocumentDock(MatterDoc doc) {
-    final rawPdf = _lib.pdfBytesFor(doc);
-    final hasPdf = rawPdf != null && rawPdf.isNotEmpty;
+  Widget _frostedPanel({
+    required Widget child,
+    double radius = 14,
+    EdgeInsetsGeometry? padding,
+  }) {
+    final r = BorderRadius.circular(radius);
     return Container(
-      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
       decoration: BoxDecoration(
-        color: context.surface.withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: context.border),
+        borderRadius: r,
         boxShadow: const [
           BoxShadow(
-            color: Color(0x16000000),
-            blurRadius: 14,
-            offset: Offset(0, 6),
+            color: Color(0x1A000000),
+            blurRadius: 18,
+            offset: Offset(0, 7),
           ),
         ],
       ),
+      child: ClipRRect(
+        borderRadius: r,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            padding: padding ??
+                const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+            decoration: BoxDecoration(
+              color: context.surface.withValues(
+                alpha: context.isDark ? 0.72 : 0.78,
+              ),
+              borderRadius: r,
+              border: Border.all(
+                color: context.border.withValues(alpha: 0.9),
+              ),
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDocumentDock(MatterDoc doc) {
+    final rawPdf = _lib.pdfBytesFor(doc);
+    final hasPdf = rawPdf != null && rawPdf.isNotEmpty;
+    return _frostedPanel(
       child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -4077,12 +5357,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 _pendingSelection = null;
               }),
             ),
+            if (_docTool == 'erase')
+              _dockBtn(
+                Icons.auto_fix_high_outlined,
+                _partialEraser
+                    ? 'Eraser: Partial stroke (tap to switch to whole stroke)'
+                    : 'Eraser: Whole stroke (tap to switch to partial)',
+                _partialEraser,
+                () => setState(() => _partialEraser = !_partialEraser),
+              ),
             const SizedBox(height: 6),
             Divider(height: 1, color: context.border),
             const SizedBox(height: 6),
             _dockBtn(
               Icons.edit_outlined,
-              'Apple Pencil / Stylus auto-draw (${_stylusAutoDraw ? "ON" : "OFF"})',
+              'Stylus auto-ink on workspace canvas (${_stylusAutoDraw ? "ON" : "OFF"})',
               _stylusAutoDraw,
               () => setState(() => _stylusAutoDraw = !_stylusAutoDraw),
             ),
@@ -4097,17 +5386,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               Icons.zoom_in_rounded,
               'Zoom in',
               false,
-              () => _lib.updateSettings(
-                (s) => s.pdfZoom = (s.pdfZoom + 0.1).clamp(0.6, 1.8),
-              ),
+              () {
+                final next = (_docZoom + 0.1).clamp(0.6, 1.8).toDouble();
+                setState(() => _docZoom = next);
+                unawaited(_lib.updateSettings((s) => s.pdfZoom = next));
+              },
             ),
             _dockBtn(
               Icons.zoom_out_rounded,
               'Zoom out',
               false,
-              () => _lib.updateSettings(
-                (s) => s.pdfZoom = (s.pdfZoom - 0.1).clamp(0.6, 1.8),
-              ),
+              () {
+                final next = (_docZoom - 0.1).clamp(0.6, 1.8).toDouble();
+                setState(() => _docZoom = next);
+                unawaited(_lib.updateSettings((s) => s.pdfZoom = next));
+              },
             ),
             _dockBtn(
               Icons.dark_mode_outlined,
@@ -4117,16 +5410,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             ),
             _dockBtn(
               Icons.view_column_outlined,
-              'Compare side-by-side',
-              _compareDoc != null,
+              'Compare side-by-side (up to $_maxReaderPanes panes)',
+              _compareDocs.isNotEmpty,
               () {
-                if (_compareDoc != null) {
-                  setState(() => _compareDoc = null);
+                if (_compareDocs.isNotEmpty &&
+                    _compareDocs.length >= math.max(0, _maxReaderPanes - 1)) {
+                  setState(() => _compareDocs.clear());
                 } else {
-                  final other = widget.matter.docs
-                      .where((d) => d.id != doc.id)
+                  final next = widget.matter.docs
+                      .where(
+                        (d) =>
+                            d.id != doc.id &&
+                            !_compareDocs.any((c) => c.id == d.id),
+                      )
                       .firstOrNull;
-                  setState(() => _compareDoc = other ?? doc);
+                  _openCompareDoc(next ?? doc);
                 }
               },
             ),
@@ -4172,10 +5470,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final doc = widget.matter.docs.where((d) => d.id == sel.docId).firstOrNull;
     final cite = _lib.formatCitation(doc, sel.page);
 
-    return Material(
-      elevation: 10,
-      borderRadius: BorderRadius.circular(14),
-      color: context.surface,
+    return _frostedPanel(
+      radius: 14,
+      padding: EdgeInsets.zero,
       child: Container(
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
@@ -4253,15 +5550,53 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     if (v != null) setState(() => _selectionTag = v);
                   },
                 ),
-                FilledButton.icon(
-                  onPressed: () => _createCardFromSelection(sel),
-                  icon: const Icon(Icons.add_box_outlined, size: 13),
-                  label: const Text(
-                    'Create card',
-                    style: TextStyle(fontSize: 12),
+                Draggable<_TextSel>(
+                  data: sel,
+                  feedback: Material(
+                    color: Colors.transparent,
+                    child: Opacity(
+                      opacity: 0.88,
+                      child: Container(
+                        width: 240,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: context.surface,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: AppTheme.brand,
+                            width: 1.5,
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Color(0x28000000),
+                              blurRadius: 14,
+                              offset: Offset(0, 6),
+                            ),
+                          ],
+                        ),
+                        child: Text(
+                          sel.text.isEmpty ? 'Drop excerpt card' : sel.text,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: context.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
+                  childWhenDragging: const SizedBox.shrink(),
+                  child: FilledButton.icon(
+                    onPressed: () => _createCardFromSelection(sel),
+                    icon: const Icon(Icons.drag_indicator_rounded, size: 13),
+                    label: const Text(
+                      'Create / Drag card',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                   ),
                 ),
                 OutlinedButton.icon(
@@ -4579,22 +5914,98 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   // -------------------------------------------------------------------------
 
   bool _wsEraseAt(String ws, Offset pt, {double radius = 18}) {
-    final before = widget.matter.strokes.length;
-    widget.matter.strokes.removeWhere(
-      (s) =>
-          s.docId == null &&
-          s.workspaceId == ws &&
-          s.points.any((p) => (p - pt).distance < radius),
+    final changed = eraseWorkspaceInkAt(
+      strokes: widget.matter.strokes,
+      workspaceId: ws,
+      worldPt: pt,
+      radius: radius,
+      partialInk: _partialEraser,
     );
-    final removed = widget.matter.strokes.length != before;
-    if (removed) _wsInkRepaint.value++;
-    return removed;
+    if (changed) _wsInkRepaint.value++;
+    return changed;
   }
 
-  Offset _wsWorldPoint(Offset local) => (local - _wsPan) / _wsZoom;
+  Offset _wsWorldPoint(Offset local) => _wsCamera.screenToWorld(local);
+
+  // -------------------------------------------------------------------------
+  // Two-finger pan / pinch-zoom on the workspace canvas
+  // -------------------------------------------------------------------------
+
+  ({Offset focal, double span})? _wsTouchMetrics() {
+    if (_wsTouchPointers.length < 2) return null;
+    final pts = _wsTouchPointers.values.take(2).toList();
+    final focal = Offset(
+      (pts[0].dx + pts[1].dx) * 0.5,
+      (pts[0].dy + pts[1].dy) * 0.5,
+    );
+    final span = math.max(1.0, (pts[0] - pts[1]).distance);
+    return (focal: focal, span: span);
+  }
+
+  void _beginWsTransform() {
+    final m = _wsTouchMetrics();
+    if (m == null) return;
+    _wsTransforming = true;
+    _wsLastFocal = m.focal;
+    _wsLastSpan = m.span;
+    _wsInkCtrl.clearAll();
+    if (_wsEraseDirty) {
+      _wsEraseDirty = false;
+      _lib.saveMatter(widget.matter, notify: false);
+    }
+    _wsActivePointer = null;
+    _wsActivePointerKind = null;
+  }
+
+  void _updateWsTransform() {
+    final m = _wsTouchMetrics();
+    if (m == null) return;
+    final focal = m.focal;
+    final span = m.span;
+    final ratio = span / _wsLastSpan;
+    final panDelta = focal - _wsLastFocal;
+    final oldZoom = _wsZoom;
+    final newZoom = (oldZoom * ratio).clamp(0.3, 2.6).toDouble();
+    final oldFocal = focal - panDelta;
+    final worldUnderOldFocal = (oldFocal - _wsPan) / oldZoom;
+    final nextPan = focal - worldUnderOldFocal * newZoom;
+    if (newZoom != oldZoom || nextPan != _wsPan) {
+      setState(() {
+        _wsZoom = newZoom;
+        _wsPan = nextPan;
+      });
+    }
+    _wsLastFocal = focal;
+    _wsLastSpan = span;
+  }
+
+  void _wsPointerHover(PointerHoverEvent e, String ws) {
+    if (_wsTransforming) return;
+    Offset? hover;
+    var radius = 9.0;
+    if (_wsTool == 'erase') {
+      hover = _wsWorldPoint(e.localPosition);
+      radius = 18.0 / _wsZoom;
+    } else if (_wsTool == 'draw' ||
+        (_isStylus(e.kind) && _stylusAutoDraw)) {
+      hover = _wsWorldPoint(e.localPosition);
+      radius = math.max(2.4, _wsInkWidth * 0.85);
+    }
+    _wsInkCtrl.setHover(hover, radius: radius);
+  }
 
   void _wsPointerDown(PointerDownEvent e, String ws) {
     final isStylus = _isStylus(e.kind);
+    if (_isTouch(e.kind)) {
+      _wsTouchPointers[e.pointer] = e.localPosition;
+      final stylusDrawing =
+          _wsActivePointer != null &&
+          _isStylus(_wsActivePointerKind ?? PointerDeviceKind.touch);
+      if (_wsTouchPointers.length >= 2 && !stylusDrawing) {
+        _beginWsTransform();
+        return;
+      }
+    }
     if (!isStylus) {
       if (_wsActivePointer != null) return;
       final isDrawTool = _wsTool == 'draw' || _wsTool == 'erase';
@@ -4630,6 +6041,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         color: _wsInkColor,
         width: _wsHighlighter ? _wsInkWidth * 3.2 : _wsInkWidth,
         highlighter: _wsHighlighter,
+        pressure: normalizedPointerPressure(e),
       );
       return;
     }
@@ -4641,6 +6053,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         color: _wsInkColor,
         width: _wsHighlighter ? _wsInkWidth * 3.2 : _wsInkWidth,
         highlighter: _wsHighlighter,
+        pressure: normalizedPointerPressure(e),
       );
       return;
     }
@@ -4648,28 +6061,49 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       _wsActivePointer = e.pointer;
       _wsActivePointerKind = e.kind;
       _wsEraseDirty = false;
+      _wsInkCtrl.setHover(pt, radius: 18.0 / _wsZoom);
       _recordUndo();
       if (_wsEraseAt(ws, pt)) _wsEraseDirty = true;
     }
   }
 
   void _wsPointerMove(PointerMoveEvent e, String ws) {
+    if (_isTouch(e.kind) && _wsTouchPointers.containsKey(e.pointer)) {
+      _wsTouchPointers[e.pointer] = e.localPosition;
+      if (_wsTransforming) {
+        _updateWsTransform();
+        return;
+      }
+    }
     if (_wsActivePointer != e.pointer) return;
     final pt = _wsWorldPoint(e.localPosition);
     if (e.kind == PointerDeviceKind.invertedStylus) {
+      _wsInkCtrl.setHover(pt, radius: 20.0 / _wsZoom);
       if (_wsEraseAt(ws, pt, radius: 20)) _wsEraseDirty = true;
       return;
     }
     if (_wsInkCtrl.isDrawing) {
-      _wsInkCtrl.addPoint(pt, minDistance: 1.2);
+      _wsInkCtrl.addPoint(
+        pt,
+        minDistance: 1.2,
+        pressure: normalizedPointerPressure(e),
+      );
       return;
     }
     if (_wsTool == 'erase') {
+      _wsInkCtrl.setHover(pt, radius: 18.0 / _wsZoom);
       if (_wsEraseAt(ws, pt)) _wsEraseDirty = true;
     }
   }
 
   void _wsPointerUp(PointerUpEvent e, String ws) {
+    if (_isTouch(e.kind)) {
+      _wsTouchPointers.remove(e.pointer);
+      if (_wsTransforming) {
+        if (_wsTouchPointers.length < 2) _wsTransforming = false;
+        return;
+      }
+    }
     if (_wsActivePointer != e.pointer) return;
     if (_isStylus(e.kind)) _wsLastStylusUpMs = nowMs();
     _wsActivePointer = null;
@@ -4683,12 +6117,45 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       return;
     }
     if (_wsInkCtrl.isDrawing) {
-      final pts = _wsInkCtrl.takeStroke();
+      final data = _wsInkCtrl.takeStrokeDetailed();
+      final pts = data.points;
       if (pts.isNotEmpty) {
+        // Phase 2.2: detect straight pen stroke connecting two cards and turn
+        // it into a persistent anchored link instead of dead ink.
+        if (!_wsInkCtrl.highlighter && pts.length >= 2) {
+          final cardBoxes = <LinkCardBox>[
+            for (final ex in widget.matter.excerpts)
+              if (ex.workspaceId == ws)
+                LinkCardBox(id: ex.id, rect: Rect.fromLTWH(ex.x, ex.y, ex.w, ex.h)),
+            for (final n in widget.matter.notes)
+              if (n.workspaceId == ws && !n.isFrame)
+                LinkCardBox(id: n.id, rect: Rect.fromLTWH(n.x, n.y, n.width, n.height)),
+          ];
+          final detected = detectInkLink(points: pts, cards: cardBoxes);
+          if (detected != null) {
+            _recordUndo();
+            widget.matter.links.add(
+              CanvasLink(
+                id: newId('l_'),
+                fromId: detected.fromId,
+                toId: detected.toId,
+                workspaceId: ws,
+                fromAnchor: detected.fromAnchor,
+                toAnchor: detected.toAnchor,
+              ),
+            );
+            _lib.saveMatter(widget.matter);
+            if (mounted) {
+              showAppToast(context, 'Connected cards with ink link.');
+            }
+            return;
+          }
+        }
         _recordUndo();
         widget.matter.strokes.add(
           CanvasStroke(
             points: pts,
+            pressures: data.pressures,
             color: _wsInkCtrl.color.toARGB32(),
             width: _wsInkCtrl.width,
             highlighter: _wsInkCtrl.highlighter,
@@ -4708,6 +6175,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   }
 
   void _wsPointerCancel(PointerCancelEvent e, String ws) {
+    if (_isTouch(e.kind)) {
+      _wsTouchPointers.remove(e.pointer);
+      if (_wsTransforming) {
+        if (_wsTouchPointers.length < 2) _wsTransforming = false;
+        return;
+      }
+    }
     if (_wsActivePointer != e.pointer) return;
     if (_isStylus(e.kind)) _wsLastStylusUpMs = nowMs();
     _wsActivePointer = null;
@@ -4744,15 +6218,94 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     return LayoutBuilder(
       builder: (context, constraints) {
         _wsViewportSize = constraints.biggest;
-        return Stack(
+        // Cull off-screen cards so large matters stay at 60/120fps.
+        final view = Rect.fromLTRB(
+          (-_wsPan.dx - 160) / _wsZoom,
+          (-_wsPan.dy - 160) / _wsZoom,
+          (constraints.maxWidth - _wsPan.dx + 160) / _wsZoom,
+          (constraints.maxHeight - _wsPan.dy + 160) / _wsZoom,
+        );
+        bool visible(Rect r) => r.overlaps(view);
+        final visibleFrames = frames.where((f) {
+          return visible(Rect.fromLTWH(f.x, f.y, f.width, f.height)) ||
+              f.id == _selectedCardId;
+        }).toList();
+        // Collapse stacked excerpts into a single representative card and
+        // cull off-screen cards so large matters stay at 60/120fps.
+        final visibleExcerpts = <Excerpt>[];
+        final seenCollapsedStacks = <String>{};
+        for (final e in excerpts) {
+          if (e.stackId != null) {
+            final members = _stackMembers(e.stackId!);
+            if (members.length >= 2 && members.first.stackCollapsed) {
+              if (!seenCollapsedStacks.add(e.stackId!)) continue;
+              final rep = members.first;
+              if (visible(Rect.fromLTWH(rep.x, rep.y, rep.w, rep.h)) ||
+                  rep.id == _selectedCardId ||
+                  rep.id == _focusedExcerptId ||
+                  rep.id == _linkingFromId ||
+                  rep.id == _stackDropTargetId) {
+                visibleExcerpts.add(rep);
+              }
+              continue;
+            }
+          }
+          if (visible(Rect.fromLTWH(e.x, e.y, e.w, e.h)) ||
+              e.id == _selectedCardId ||
+              e.id == _focusedExcerptId ||
+              e.id == _linkingFromId ||
+              e.id == _stackDropTargetId) {
+            visibleExcerpts.add(e);
+          }
+        }
+        final excerptOrder = <String, int>{
+          for (var i = 0; i < visibleExcerpts.length; i++)
+            visibleExcerpts[i].id: i,
+        };
+        int excerptZ(Excerpt e) {
+          if (e.id == _selectedCardId ||
+              e.id == _focusedExcerptId ||
+              e.id == _linkingFromId) {
+            return 2;
+          }
+          if (e.id == _stackDropTargetId) return 1;
+          return 0;
+        }
+        visibleExcerpts.sort((a, b) {
+          final byZ = excerptZ(a).compareTo(excerptZ(b));
+          if (byZ != 0) return byZ;
+          if (a.stackId != null && a.stackId == b.stackId) {
+            final byOrder = b.stackOrder.compareTo(a.stackOrder);
+            if (byOrder != 0) return byOrder;
+          }
+          return (excerptOrder[a.id] ?? 0).compareTo(excerptOrder[b.id] ?? 0);
+        });
+        final visibleNotes = notes.where((n) {
+          return visible(Rect.fromLTWH(n.x, n.y, n.width, n.height)) ||
+              n.id == _selectedCardId ||
+              n.id == _linkingFromId;
+        }).toList();
+        return DragTarget<_TextSel>(
+          onAcceptWithDetails: (details) {
+            final box = context.findRenderObject() as RenderBox?;
+            final local = box != null
+                ? box.globalToLocal(details.offset)
+                : details.offset;
+            final world = _wsCamera.screenToWorld(local);
+            _createCardFromSelection(details.data, dropWorldPosition: world);
+          },
+          builder: (context, candidates, _) => Stack(
           children: [
             // Infinite dot-grid + Stylus auto-draw + pan/draw surface
-            Listener(
+            MouseRegion(
+              onExit: (_) => _wsInkCtrl.setHover(null),
+              child: Listener(
               behavior: HitTestBehavior.opaque,
               onPointerDown: (e) => _wsPointerDown(e, ws),
               onPointerMove: (e) => _wsPointerMove(e, ws),
               onPointerUp: (e) => _wsPointerUp(e, ws),
               onPointerCancel: (e) => _wsPointerCancel(e, ws),
+              onPointerHover: (e) => _wsPointerHover(e, ws),
               onPointerSignal: (event) {
                 if (event is! PointerScrollEvent) return;
                 // Let an inner scrollable (note editor, card list) win the
@@ -4793,14 +6346,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     : null,
                 onPanStart: _wsTool == 'move'
                     ? (d) {
-                        if (_wsActivePointer != null || _wsInkCtrl.isActive) {
+                        if (_wsTransforming ||
+                            _wsTouchPointers.length >= 2 ||
+                            _wsActivePointer != null ||
+                            _wsInkCtrl.isActive) {
                           return;
                         }
                       }
                     : null,
                 onPanUpdate: _wsTool == 'move'
                     ? (d) {
-                        if (_wsActivePointer != null || _wsInkCtrl.isActive) {
+                        if (_wsTransforming ||
+                            _wsTouchPointers.length >= 2 ||
+                            _wsActivePointer != null ||
+                            _wsInkCtrl.isActive) {
                           return;
                         }
                         setState(() => _wsPan += d.delta);
@@ -4823,7 +6382,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         clipBehavior: Clip.none,
                         children: [
                           // Section frames (background layer)
-                          for (final f in frames) _buildSectionFrame(f),
+                          for (final f in visibleFrames) _buildSectionFrame(f),
 
                           // Card-to-card connections
                           if (links.isNotEmpty)
@@ -4837,16 +6396,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                     lineColor: AppTheme.brand,
                                     pan: _wsPan,
                                     zoom: _wsZoom,
+                                    highlightId:
+                                        _focusedExcerptId ??
+                                        _selectedCardId ??
+                                        _linkingFromId,
                                   ),
                                 ),
                               ),
                             ),
 
                           // Excerpt cards
-                          for (final e in excerpts) _buildExcerptCard(e),
+                          for (final e in visibleExcerpts) _buildExcerptCard(e),
 
                           // Sticky / Video cards
-                          for (final n in notes) _buildNoteCard(n),
+                          for (final n in visibleNotes) _buildNoteCard(n),
 
                           // Committed freehand workspace ink strokes (always mounted so first stroke shows with zero setState)
                           Positioned.fill(
@@ -4859,6 +6422,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                     pan: _wsPan,
                                     zoom: _wsZoom,
                                     cache: _wsInkCache,
+                                    darkBackground: context.isDark,
                                     repaint: _wsInkRepaint,
                                   ),
                                 ),
@@ -4876,6 +6440,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                     worldSpace: true,
                                     pan: _wsPan,
                                     zoom: _wsZoom,
+                                    multiplyHighlighter: !context.isDark,
                                   ),
                                 ),
                               ),
@@ -4887,6 +6452,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   ),
                 ),
               ),
+            ),
             ),
 
             // Right-edge floating WorkspaceDock
@@ -4900,10 +6466,190 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 child: SingleChildScrollView(child: _buildWorkspaceDock()),
               ),
             ),
+
+            // Link mode hint banner
+            if (_linkingFromId != null)
+              Positioned(
+                top: 14,
+                left: 14,
+                right: 76,
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: _frostedPanel(
+                    radius: 999,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 5,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.link_rounded,
+                          size: 14,
+                          color: AppTheme.brand,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            'Select a card to link',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: context.textPrimary,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        InkWell(
+                          onTap: () => setState(() => _linkingFromId = null),
+                          borderRadius: BorderRadius.circular(999),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            child: Text(
+                              'Cancel',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.brand,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
           ],
+          ),
         );
       },
     );
+  }
+
+  void _clearTransientState() {
+    if (_pendingSelection == null &&
+        _linkingFromId == null &&
+        _selectedCardId == null &&
+        _stackDropTargetId == null &&
+        _docLinkStart == null) {
+      return;
+    }
+    setState(() {
+      _pendingSelection = null;
+      _linkingFromId = null;
+      _selectedCardId = null;
+      _stackDropTargetId = null;
+      _docLinkStart = null;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Excerpt stacks (LiquidText-style grouped cards)
+  // ---------------------------------------------------------------------------
+
+  List<Excerpt> _stackMembers(String stackId) {
+    final members = widget.matter.excerpts
+        .where((e) => e.stackId == stackId)
+        .toList();
+    members.sort((a, b) {
+      final byOrder = a.stackOrder.compareTo(b.stackOrder);
+      if (byOrder != 0) return byOrder;
+      final byTime = a.createdAt.compareTo(b.createdAt);
+      if (byTime != 0) return byTime;
+      return a.id.compareTo(b.id);
+    });
+    return members;
+  }
+
+  Excerpt _stackRepresentative(Excerpt e) {
+    final id = e.stackId;
+    if (id == null) return e;
+    final members = _stackMembers(id);
+    if (members.length < 2) return e;
+    return members.first;
+  }
+
+  void _stackExcerpts(Excerpt dragged, Excerpt target) {
+    final targetRep = _stackRepresentative(target);
+    final draggedRep = _stackRepresentative(dragged);
+    if (targetRep.id == draggedRep.id) return;
+    if (targetRep.stackId != null &&
+        targetRep.stackId == draggedRep.stackId) {
+      return;
+    }
+    final targetStack = targetRep.stackId != null
+        ? _stackMembers(targetRep.stackId!)
+        : <Excerpt>[targetRep];
+    final draggedStack = draggedRep.stackId != null
+        ? _stackMembers(draggedRep.stackId!)
+        : <Excerpt>[draggedRep];
+    final merged = <Excerpt>[
+      ...targetStack,
+      ...draggedStack.where(
+        (m) => !targetStack.any((t) => t.id == m.id),
+      ),
+    ];
+    _recordUndo();
+    final stackId = targetRep.stackId ?? newId('st_');
+    final baseX = targetRep.x;
+    final baseY = targetRep.y;
+    for (var i = 0; i < merged.length; i++) {
+      final m = merged[i];
+      m.stackId = stackId;
+      m.stackOrder = i;
+      m.stackCollapsed = true;
+      m.x = baseX + i * 22.0;
+      m.y = baseY + i * 22.0;
+    }
+    _lib.saveMatter(widget.matter);
+    showAppToast(
+      context,
+      'Stacked ${merged.length} cards. Tap the stack badge to expand.',
+    );
+  }
+
+  void _toggleStackCollapsed(Excerpt e) {
+    final stackId = e.stackId;
+    if (stackId == null) return;
+    final members = _stackMembers(stackId);
+    if (members.length < 2) return;
+    final next = !members.first.stackCollapsed;
+    _recordUndo();
+    for (final m in members) {
+      m.stackCollapsed = next;
+    }
+    _lib.saveMatter(widget.matter);
+    showAppToast(context, next ? 'Stack collapsed.' : 'Stack expanded.');
+  }
+
+  void _ungroupStack(Excerpt e) {
+    final stackId = e.stackId;
+    if (stackId == null) return;
+    final members = _stackMembers(stackId);
+    if (members.length < 2) return;
+    _recordUndo();
+    final wasCollapsed = members.first.stackCollapsed;
+    final baseX = members.first.x;
+    final baseY = members.first.y;
+    for (var i = 0; i < members.length; i++) {
+      final m = members[i];
+      if (wasCollapsed) {
+        m.x = baseX + i * 28.0;
+        m.y = baseY + i * 28.0;
+      }
+      m.stackId = null;
+      m.stackOrder = 0;
+      m.stackCollapsed = false;
+    }
+    _lib.saveMatter(widget.matter);
+    showAppToast(context, 'Ungrouped stack.');
   }
 
   void _fitWorkspaceToContent() {
@@ -5081,6 +6827,48 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final bgColor = e.cardColor != null
         ? colorFromInt(e.cardColor!)
         : (context.isDark ? const Color(0xFF151F33) : Colors.white);
+    final stackMembers = e.stackId != null
+        ? _stackMembers(e.stackId!)
+        : const <Excerpt>[];
+    final inStack = stackMembers.length > 1;
+    final stackCollapsed = inStack && stackMembers.first.stackCollapsed;
+    final moveTargets = inStack ? stackMembers : <Excerpt>[e];
+    final stackRep = _stackRepresentative(e);
+    final isDropTarget = _stackDropTargetId != null &&
+        _stackDropTargetId == stackRep.id;
+    final linkingTarget = _linkingFromId != null && _linkingFromId != e.id;
+
+    Widget wrapStackShell(Widget card) {
+      if (!stackCollapsed) return card;
+      Widget edge(double offset, double opacity) {
+        return Positioned(
+          left: offset,
+          top: offset,
+          right: -offset,
+          bottom: -offset,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: bgColor.withValues(alpha: opacity),
+                borderRadius: BorderRadius.circular(3),
+                border: Border.all(
+                  color: spec.color.withValues(alpha: 0.32),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      return Stack(
+        clipBehavior: Clip.none,
+        children: [
+          edge(10, context.isDark ? 0.45 : 0.72),
+          edge(5, context.isDark ? 0.62 : 0.88),
+          card,
+        ],
+      );
+    }
 
     return Positioned(
       left: e.x * _wsZoom + _wsPan.dx,
@@ -5100,40 +6888,105 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             _jumpToDocPage(e.docId, e.page, focusCardId: e.id);
           }
         },
+        onPanStart: (_) {
+          if (_selectedCardId != e.id) {
+            setState(() => _selectedCardId = e.id);
+          }
+        },
         onPanUpdate: (d) {
           if (_wsInkCtrl.isActive || _wsActivePointer != null) return;
+          final dx = d.delta.dx / _wsZoom;
+          final dy = d.delta.dy / _wsZoom;
+          String? dropId;
           setState(() {
-            e.x += d.delta.dx / _wsZoom;
-            e.y += d.delta.dy / _wsZoom;
+            for (final m in moveTargets) {
+              m.x += dx;
+              m.y += dy;
+            }
+            final center = Offset(e.x + e.w / 2, e.y + e.h / 2);
+            for (final o in widget.matter.excerpts) {
+              if (o.workspaceId != e.workspaceId) continue;
+              if (o.id == e.id) continue;
+              if (e.stackId != null && o.stackId == e.stackId) continue;
+              final oRep = _stackRepresentative(o);
+              if (e.stackId != null && oRep.stackId == e.stackId) continue;
+              final oCollapsed = o.stackId != null &&
+                  oRep.id != o.id &&
+                  _stackMembers(o.stackId!).first.stackCollapsed;
+              final anchor = oCollapsed ? oRep : o;
+              final rect = Rect.fromLTWH(
+                anchor.x,
+                anchor.y,
+                anchor.w,
+                anchor.h,
+              );
+              if (rect.contains(center)) {
+                dropId = oRep.id;
+                break;
+              }
+            }
+            if (dropId != _stackDropTargetId) {
+              _stackDropTargetId = dropId;
+            }
           });
         },
+        onPanCancel: () {
+          if (_stackDropTargetId != null) {
+            setState(() => _stackDropTargetId = null);
+          }
+        },
         onPanEnd: (_) {
+          final dropId = _stackDropTargetId;
+          if (dropId != null) {
+            setState(() => _stackDropTargetId = null);
+            final target = widget.matter.excerpts
+                .where((x) => x.id == dropId)
+                .firstOrNull;
+            if (target != null) {
+              _stackExcerpts(e, target);
+              return;
+            }
+          } else if (_stackDropTargetId != null) {
+            setState(() => _stackDropTargetId = null);
+          }
           if (_lib.settings.snapToGrid) {
-            e.x = (e.x / 28).round() * 28.0;
-            e.y = (e.y / 28).round() * 28.0;
+            for (final m in moveTargets) {
+              m.x = (m.x / 28).round() * 28.0;
+              m.y = (m.y / 28).round() * 28.0;
+            }
           }
           _lib.saveMatter(widget.matter);
         },
         child: Transform.scale(
           scale: _wsZoom,
           alignment: Alignment.topLeft,
-          child: Container(
+          child: wrapStackShell(
+            Container(
             width: e.w,
+            constraints: BoxConstraints(minHeight: e.collapsed ? 0 : e.h),
           decoration: BoxDecoration(
             color: bgColor,
             borderRadius: BorderRadius.circular(3),
             border: Border.all(
-              color: selected
+              color: isDropTarget || selected
                   ? AppTheme.brand
+                  : linkingTarget
+                  ? AppTheme.brand.withValues(alpha: 0.55)
                   : spec.color.withValues(alpha: 0.45),
-              width: selected ? 2 : 1,
+              width: isDropTarget || selected ? 2 : 1,
             ),
-            boxShadow: const [
-              BoxShadow(
+            boxShadow: [
+              const BoxShadow(
                 color: Color(0x18000000),
                 blurRadius: 12,
                 offset: Offset(0, 5),
               ),
+              if (isDropTarget)
+                BoxShadow(
+                  color: AppTheme.brand.withValues(alpha: 0.35),
+                  blurRadius: 16,
+                  spreadRadius: 2,
+                ),
             ],
           ),
           child: Column(
@@ -5163,6 +7016,104 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             color: AppTheme.brand,
                           ),
                         ),
+                      ),
+                    ),
+                    if (inStack)
+                      Tooltip(
+                        message: stackCollapsed
+                            ? 'Expand stack (${stackMembers.length} cards)'
+                            : 'Collapse stack (${stackMembers.length} cards)',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => _toggleStackCollapsed(e),
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 4),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppTheme.brand.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  stackCollapsed
+                                      ? Icons.layers_rounded
+                                      : Icons.layers_outlined,
+                                  size: 11,
+                                  color: AppTheme.brand,
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  '${stackMembers.length}',
+                                  style: const TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                    color: AppTheme.brand,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (doc != null &&
+                        (doc.pageTextLines[e.page]?.isNotEmpty ?? false) &&
+                        e.rectNorm != null) ...[
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 22, minHeight: 24),
+                        tooltip: 'Grow excerpt upward by 1 line',
+                        onPressed: () =>
+                            _resizeExcerptEdge(e, ExcerptEdge.top, 1),
+                        icon: const Icon(Icons.vertical_align_top_rounded,
+                            size: 13),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 22, minHeight: 24),
+                        tooltip: 'Shrink excerpt from bottom by 1 line',
+                        onPressed: () =>
+                            _resizeExcerptEdge(e, ExcerptEdge.bottom, -1),
+                        icon: const Icon(Icons.remove_rounded, size: 13),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 22, minHeight: 24),
+                        tooltip: 'Grow excerpt downward by 1 line',
+                        onPressed: () =>
+                            _resizeExcerptEdge(e, ExcerptEdge.bottom, 1),
+                        icon: const Icon(Icons.vertical_align_bottom_rounded,
+                            size: 13),
+                      ),
+                    ],
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 24, minHeight: 24),
+                      tooltip: e.collapsed
+                          ? 'Expand excerpt'
+                          : 'Collapse excerpt',
+                      onPressed: () {
+                        _recordUndo();
+                        setState(() => e.collapsed = !e.collapsed);
+                        _lib.saveMatter(widget.matter);
+                      },
+                      icon: Icon(
+                        e.collapsed
+                            ? Icons.expand_more_rounded
+                            : Icons.expand_less_rounded,
+                        size: 15,
                       ),
                     ),
                     // Issue tag dropdown chip
@@ -5219,13 +7170,28 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   ],
                 ),
               ),
-              if (img != null && img.isNotEmpty)
+              if (!e.collapsed && img != null && img.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: Image.memory(img, fit: BoxFit.contain, height: 110),
-                  ),
+                  child: (e.shape == 'polygon' &&
+                          e.polygon != null &&
+                          e.polygon!.length >= 3)
+                      ? ClipPath(
+                          clipper: _PolygonClipper(e.polygon!),
+                          child: Image.memory(
+                            img,
+                            fit: BoxFit.contain,
+                            height: 110,
+                          ),
+                        )
+                      : ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: Image.memory(
+                            img,
+                            fit: BoxFit.contain,
+                            height: 110,
+                          ),
+                        ),
                 ),
               if (e.extractedText.isNotEmpty)
                 Padding(
@@ -5239,7 +7205,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     ),
                     child: Text(
                       e.extractedText,
-                      maxLines: 5,
+                      maxLines: e.collapsed ? 2 : 5,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontFamily: 'Source Serif 4',
@@ -5250,7 +7216,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     ),
                   ),
                 ),
-              if (e.note.isNotEmpty)
+              if (!e.collapsed && e.note.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
                   child: Text(
@@ -5259,6 +7225,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   ),
                 ),
               // Card action footer
+              if (!e.collapsed)
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
@@ -5295,6 +7262,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         color: _linkingFromId == e.id ? AppTheme.brand : null,
                       ),
                     ),
+                    if (inStack)
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Ungroup stack',
+                        onPressed: () => _ungroupStack(e),
+                        icon: const Icon(Icons.layers_clear_rounded, size: 12.5),
+                      ),
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       tooltip: 'Copy with citation',
@@ -5330,6 +7304,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           _focusedExcerptId = null;
                           _showPointOutFlash = false;
                         }
+                        if (_selectedCardId == e.id) _selectedCardId = null;
+                        if (_stackDropTargetId == e.id) {
+                          _stackDropTargetId = null;
+                        }
                         _lib.deleteExcerpt(widget.matter, e);
                       },
                       icon: const Icon(
@@ -5337,10 +7315,34 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         size: 12.5,
                       ),
                     ),
+                    MouseRegion(
+                      cursor: SystemMouseCursors.resizeDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) {
+                          setState(() {
+                            e.w = (e.w + d.delta.dx / _wsZoom)
+                                .clamp(200.0, 680.0);
+                            e.h = (e.h + d.delta.dy / _wsZoom)
+                                .clamp(110.0, 900.0);
+                          });
+                        },
+                        onPanEnd: (_) => _lib.saveMatter(widget.matter),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(
+                            Icons.south_east_rounded,
+                            size: 13,
+                            color: context.textMuted,
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
             ],
+          ),
           ),
         ),
       ),
@@ -5373,6 +7375,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             setState(() => _selectedCardId = n.id);
           }
         },
+        onPanStart: (_) {
+          if (_selectedCardId != n.id) {
+            setState(() => _selectedCardId = n.id);
+          }
+        },
         onPanUpdate: (d) {
           if (_wsInkCtrl.isActive || _wsActivePointer != null) return;
           setState(() {
@@ -5380,12 +7387,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             n.y += d.delta.dy / _wsZoom;
           });
         },
-        onPanEnd: (_) => _lib.saveMatter(widget.matter),
+        onPanEnd: (_) {
+          if (_lib.settings.snapToGrid) {
+            n.x = (n.x / 28).round() * 28.0;
+            n.y = (n.y / 28).round() * 28.0;
+          }
+          _lib.saveMatter(widget.matter);
+        },
         child: Transform.scale(
           scale: _wsZoom,
           alignment: Alignment.topLeft,
           child: Container(
             width: n.width,
+            constraints: BoxConstraints(minHeight: n.height),
           padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
           decoration: BoxDecoration(
             color: cardBg,
@@ -5503,6 +7517,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       color: context.textMuted,
                     ),
                   ),
+                  const SizedBox(width: 6),
+                  MouseRegion(
+                    cursor: SystemMouseCursors.resizeDownRight,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanUpdate: (d) {
+                        setState(() {
+                          n.width = (n.width + d.delta.dx / _wsZoom)
+                              .clamp(180.0, 640.0);
+                          n.height = (n.height + d.delta.dy / _wsZoom)
+                              .clamp(100.0, 800.0);
+                        });
+                      },
+                      onPanEnd: (_) => _lib.saveMatter(widget.matter),
+                      child: Padding(
+                        padding: const EdgeInsets.all(3),
+                        child: Icon(
+                          Icons.south_east_rounded,
+                          size: 12.5,
+                          color: context.textMuted,
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ],
@@ -5515,20 +7553,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   }
 
   Widget _buildWorkspaceDock() {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-      decoration: BoxDecoration(
-        color: context.surface.withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: context.border),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x16000000),
-            blurRadius: 14,
-            offset: Offset(0, 6),
-          ),
-        ],
-      ),
+    return _frostedPanel(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -5562,6 +7587,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             _wsTool == 'erase',
             () => setState(() => _wsTool = 'erase'),
           ),
+          if (_wsTool == 'erase')
+            _dockBtn(
+              Icons.auto_fix_high_outlined,
+              _partialEraser
+                  ? 'Eraser: Partial stroke (tap to switch to whole stroke)'
+                  : 'Eraser: Whole stroke (tap to switch to partial)',
+              _partialEraser,
+              () => setState(() => _partialEraser = !_partialEraser),
+            ),
           // Ink color dots for workspace pen / highlighter
           if (_wsTool == 'draw') ...[
             const SizedBox(height: 4),
@@ -5700,6 +7734,90 @@ class _DotGridPainter extends CustomPainter {
       old.pan != pan || old.zoom != zoom || old.dotColor != dotColor;
 }
 
+class _TextSelectionPainter extends CustomPainter {
+  final List<List<double>>? lineRects;
+  final List<double>? rectNorm;
+
+  _TextSelectionPainter({this.lineRects, this.rectNorm});
+
+  Rect _toRect(List<double> r, Size size) => Rect.fromLTWH(
+        r[0] * size.width,
+        r[1] * size.height,
+        r[2] * size.width,
+        r[3] * size.height,
+      );
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rects = <Rect>[];
+    if (lineRects != null && lineRects!.isNotEmpty) {
+      for (final r in lineRects!) {
+        if (r.length >= 4) rects.add(_toRect(r, size));
+      }
+    } else if (rectNorm != null && rectNorm!.length >= 4) {
+      rects.add(_toRect(rectNorm!, size));
+    }
+    if (rects.isEmpty) return;
+    final fill = Paint()
+      ..color = AppTheme.brand.withValues(alpha: 0.17)
+      ..style = PaintingStyle.fill;
+    final stroke = Paint()
+      ..color = AppTheme.brand.withValues(alpha: 0.55)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.1;
+    for (final r in rects) {
+      final rr = RRect.fromRectAndRadius(r, const Radius.circular(3));
+      canvas.drawRRect(rr, fill);
+      canvas.drawRRect(rr, stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TextSelectionPainter old) =>
+      old.lineRects != lineRects || old.rectNorm != rectNorm;
+}
+
+class _PolygonClipper extends CustomClipper<Path> {
+  final List<Offset> normalizedPoints;
+
+  _PolygonClipper(this.normalizedPoints);
+
+  @override
+  Path getClip(Size size) {
+    final path = Path();
+    if (normalizedPoints.length < 3) {
+      return path..addRect(Offset.zero & size);
+    }
+    var minX = double.infinity;
+    var maxX = double.negativeInfinity;
+    var minY = double.infinity;
+    var maxY = double.negativeInfinity;
+    for (final p in normalizedPoints) {
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    final w = math.max(1e-4, maxX - minX);
+    final h = math.max(1e-4, maxY - minY);
+    for (var i = 0; i < normalizedPoints.length; i++) {
+      final p = normalizedPoints[i];
+      final x = ((p.dx - minX) / w) * size.width;
+      final y = ((p.dy - minY) / h) * size.height;
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    return path..close();
+  }
+
+  @override
+  bool shouldReclip(covariant _PolygonClipper oldClipper) =>
+      oldClipper.normalizedPoints != normalizedPoints;
+}
+
 class _RectOverlayPainter extends CustomPainter {
   final Rect rectNorm;
   final Color color;
@@ -5732,12 +7850,14 @@ class _NormStrokePainter extends CustomPainter {
   final String docId;
   final int page;
   final InkPathCache cache;
+  final bool darkBackground;
 
   _NormStrokePainter({
     required this.allStrokes,
     required this.docId,
     required this.page,
     required this.cache,
+    this.darkBackground = false,
     super.repaint,
   });
 
@@ -5749,29 +7869,23 @@ class _NormStrokePainter extends CustomPainter {
     for (final s in allStrokes) {
       if (s.docId != docId || s.page != page || s.points.isEmpty) continue;
       final hl = s.highlighter;
-      final color = hl ? s.ink.withValues(alpha: 0.34) : s.ink;
-      if (s.points.length == 1) {
-        canvas.drawCircle(
-          Offset(s.points[0].dx * sx, s.points[0].dy * sy),
-          s.width * 0.5,
-          Paint()
-            ..color = color
-            ..style = PaintingStyle.fill,
-        );
-        continue;
-      }
-      final path = cache.fetch(
-        '${s.id}_$sizeKey',
-        () => buildSmoothInkPath(s.points, scaleX: sx, scaleY: sy),
-      );
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = color
-          ..strokeWidth = s.width
-          ..style = PaintingStyle.stroke
-          ..strokeCap = hl ? StrokeCap.square : StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
+      paintInkStroke(
+        canvas,
+        points: s.points,
+        pressures: s.highlighter ? null : s.pressures,
+        color: s.ink,
+        width: s.width,
+        highlighter: hl,
+        highlighterAlpha: 0.34,
+        scaleX: sx,
+        scaleY: sy,
+        squareCap: true,
+        usePressure: !hl,
+        forceTaper: !hl,
+        multiplyHighlighter: hl && !darkBackground,
+        pathCache: cache,
+        pathCacheKey:
+            '${s.id}_$sizeKey${s.pressures != null ? '_p${s.pressures!.length}' : ''}',
       );
     }
   }
@@ -5779,6 +7893,7 @@ class _NormStrokePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _NormStrokePainter old) =>
       old.cache != cache ||
+      old.darkBackground != darkBackground ||
       old.docId != docId ||
       old.page != page ||
       !sameInkStrokes(old.allStrokes, allStrokes);
@@ -5790,6 +7905,7 @@ class _CanvasStrokePainter extends CustomPainter {
   final Offset pan;
   final double zoom;
   final InkPathCache cache;
+  final bool darkBackground;
 
   _CanvasStrokePainter({
     required this.allStrokes,
@@ -5797,11 +7913,19 @@ class _CanvasStrokePainter extends CustomPainter {
     required this.cache,
     this.pan = Offset.zero,
     this.zoom = 1.0,
+    this.darkBackground = false,
     super.repaint,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
+    // World-space viewport for off-screen stroke culling.
+    final visibleWorld = Rect.fromLTRB(
+      -pan.dx / zoom - 24,
+      -pan.dy / zoom - 24,
+      (size.width - pan.dx) / zoom + 24,
+      (size.height - pan.dy) / zoom + 24,
+    );
     canvas.save();
     canvas.translate(pan.dx, pan.dy);
     canvas.scale(zoom);
@@ -5809,27 +7933,22 @@ class _CanvasStrokePainter extends CustomPainter {
       if (s.docId != null || s.workspaceId != workspaceId || s.points.isEmpty) {
         continue;
       }
+      if (!s.bounds.overlaps(visibleWorld)) continue;
       final hl = s.highlighter;
-      final color = hl ? s.ink.withValues(alpha: 0.34) : s.ink;
-      if (s.points.length == 1) {
-        canvas.drawCircle(
-          s.points[0],
-          s.width * 0.5,
-          Paint()
-            ..color = color
-            ..style = PaintingStyle.fill,
-        );
-        continue;
-      }
-      final path = cache.fetch(s.id, () => buildSmoothInkPath(s.points));
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = color
-          ..strokeWidth = s.width
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
+      paintInkStroke(
+        canvas,
+        points: s.points,
+        pressures: hl ? null : s.pressures,
+        color: s.ink,
+        width: s.width,
+        highlighter: hl,
+        highlighterAlpha: 0.34,
+        squareCap: true,
+        usePressure: !hl,
+        forceTaper: !hl,
+        multiplyHighlighter: hl && !darkBackground,
+        pathCache: cache,
+        pathCacheKey: s.id,
       );
     }
     canvas.restore();
@@ -5840,6 +7959,7 @@ class _CanvasStrokePainter extends CustomPainter {
       old.pan != pan ||
       old.zoom != zoom ||
       old.cache != cache ||
+      old.darkBackground != darkBackground ||
       old.workspaceId != workspaceId ||
       !sameInkStrokes(old.allStrokes, allStrokes);
 }
@@ -5851,6 +7971,7 @@ class _ConnectionPainter extends CustomPainter {
   final Color lineColor;
   final Offset pan;
   final double zoom;
+  final String? highlightId;
 
   _ConnectionPainter({
     required this.links,
@@ -5859,13 +7980,18 @@ class _ConnectionPainter extends CustomPainter {
     required this.lineColor,
     this.pan = Offset.zero,
     this.zoom = 1.0,
+    this.highlightId,
   });
 
-  Offset? _centerFor(String id) {
+  LinkCardBox? _cardBoxFor(String id) {
     final e = excerpts.where((x) => x.id == id).firstOrNull;
-    if (e != null) return Offset(e.x + e.w / 2, e.y + e.h / 2);
+    if (e != null) {
+      return LinkCardBox(id: e.id, rect: Rect.fromLTWH(e.x, e.y, e.w, e.h));
+    }
     final n = notes.where((x) => x.id == id).firstOrNull;
-    if (n != null) return Offset(n.x + n.width / 2, n.y + 60);
+    if (n != null) {
+      return LinkCardBox(id: n.id, rect: Rect.fromLTWH(n.x, n.y, n.width, n.height));
+    }
     return null;
   }
 
@@ -5874,22 +8000,49 @@ class _ConnectionPainter extends CustomPainter {
     canvas.save();
     canvas.translate(pan.dx, pan.dy);
     canvas.scale(zoom);
-    final paint = Paint()
-      ..color = lineColor.withValues(alpha: 0.65)
-      ..strokeWidth = 2.0
-      ..style = PaintingStyle.stroke;
-
     for (final link in links) {
-      final a = _centerFor(link.fromId);
-      final b = _centerFor(link.toId);
-      if (a == null || b == null) continue;
-      final dx = (b.dx - a.dx).abs() * 0.45;
-      final path = Path()
-        ..moveTo(a.dx, a.dy)
-        ..cubicTo(a.dx + dx, a.dy, b.dx - dx, b.dy, b.dx, b.dy);
-      canvas.drawPath(path, paint);
-      canvas.drawCircle(a, 4, Paint()..color = lineColor);
-      canvas.drawCircle(b, 4, Paint()..color = lineColor);
+      final boxA = _cardBoxFor(link.fromId);
+      final boxB = _cardBoxFor(link.toId);
+      if (boxA == null || boxB == null) continue;
+      final a = boxA.resolveAnchor(link.fromAnchor);
+      final b = boxB.resolveAnchor(link.toAnchor);
+      final related = highlightId == null ||
+          link.fromId == highlightId ||
+          link.toId == highlightId;
+      final dist = (b - a).distance;
+      final baseAlpha = linkFadeOpacity(
+        dist,
+        selected: highlightId != null && related,
+      );
+      final alpha = highlightId == null
+          ? baseAlpha
+          : (related ? 0.96 : 0.16);
+      final paint = Paint()
+        ..color = lineColor.withValues(alpha: alpha)
+        ..strokeWidth = highlightId != null && related ? 2.6 : 2.0
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round;
+      final path = buildConnectionCurve(a, b);
+      if (link.fromAnchor != null || link.toAnchor != null) {
+        drawDashedPath(canvas, path, paint, dash: 7, gap: 4);
+      } else {
+        canvas.drawPath(path, paint);
+      }
+      final dotAlpha = highlightId == null ? 0.95 : (related ? 1.0 : 0.25);
+      final dotPaint = Paint()..color = lineColor.withValues(alpha: dotAlpha);
+      final pinRadius = related ? 4.5 : 3.0;
+      canvas.drawCircle(a, pinRadius, dotPaint);
+      canvas.drawCircle(b, pinRadius, dotPaint);
+      canvas.drawCircle(
+        a,
+        pinRadius * 0.45,
+        Paint()..color = Colors.white.withValues(alpha: dotAlpha),
+      );
+      canvas.drawCircle(
+        b,
+        pinRadius * 0.45,
+        Paint()..color = Colors.white.withValues(alpha: dotAlpha),
+      );
     }
     canvas.restore();
   }
@@ -5897,7 +8050,8 @@ class _ConnectionPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ConnectionPainter old) =>
       links.isNotEmpty ||
-      old.links.length != links.length ||
+      old.links.isNotEmpty ||
+      old.highlightId != highlightId ||
       old.pan != pan ||
       old.zoom != zoom ||
       old.lineColor != lineColor;

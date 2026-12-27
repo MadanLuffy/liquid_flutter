@@ -80,6 +80,19 @@ void main() {
     expect(decoded.excerpts.single.tag, 'hot');
   });
 
+  test('MatterDoc preserves optional PDF line geometry', () {
+    final matter = _sampleMatter();
+    matter.docs.first.pageTextLines[1] = [
+      DocTextLine(text: 'Apex Holdings LLC', left: 0.1, top: 0.1, width: 0.3, height: 0.02),
+    ];
+    final decoded = Matter.fromJson(matter.toJson());
+    final lines = decoded.docs.first.pageTextLines;
+    expect(lines[1], isNotNull);
+    expect(lines[1]!.single.text, 'Apex Holdings LLC');
+    expect(lines[1]!.single.left, closeTo(0.1, 1e-9));
+    expect(lines[1]!.single.height, closeTo(0.02, 1e-9));
+  });
+
   test('IntelService extracts entities, timeline, and brief summary', () {
     final matter = _sampleMatter();
     final di = IntelService.instance.analyzeDocument(matter.docs.first);

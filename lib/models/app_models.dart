@@ -162,6 +162,54 @@ class PageLabelRange {
       );
 }
 
+/// One laid-out line of text with its normalized (0..1) page bounding box.
+///
+/// Stored alongside [MatterDoc.pageTexts] when a PDF text layer is available
+/// so pen/lasso selections map to the actual rendered text instead of a
+/// proportional guess across paragraph text. Optional in saved JSON/Hive data.
+class DocTextLine {
+  String text;
+  double left;
+  double top;
+  double width;
+  double height;
+
+  DocTextLine({
+    required this.text,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+  });
+
+  Rect get rect => Rect.fromLTWH(left, top, width, height);
+
+  Map<String, dynamic> toJson() => {
+        'text': text,
+        'rect': [left, top, width, height],
+      };
+
+  static DocTextLine? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final text = (raw['text'] ?? '').toString().trim();
+    final rect = raw['rect'];
+    if (text.isEmpty || rect is! List || rect.length < 4) return null;
+    final l = (rect[0] as num?)?.toDouble();
+    final t = (rect[1] as num?)?.toDouble();
+    final w = (rect[2] as num?)?.toDouble();
+    final h = (rect[3] as num?)?.toDouble();
+    if (l == null || t == null || w == null || h == null) return null;
+    if (w <= 0 || h <= 0) return null;
+    return DocTextLine(
+      text: text,
+      left: l.clamp(0.0, 1.0).toDouble(),
+      top: t.clamp(0.0, 1.0).toDouble(),
+      width: w.clamp(0.0, 1.0).toDouble(),
+      height: h.clamp(0.0, 1.0).toDouble(),
+    );
+  }
+}
+
 class MatterDoc {
   final String id;
   String name;
@@ -178,10 +226,13 @@ class MatterDoc {
   int batesDigits;
   List<PageLabelRange> pageLabels;
   Map<int, String> pageTexts;
+  Map<int, List<DocTextLine>> pageTextLines;
   Map<int, int> pageRotations;
   List<int> hiddenPages;
   List<int> pageOrder;
   List<DocTocEntry> toc;
+  /// Optional persisted squeeze view state: `{enabled, mode, context, tag}`.
+  Map<String, dynamic>? squeeze;
 
   MatterDoc({
     required this.id,
@@ -199,12 +250,15 @@ class MatterDoc {
     this.batesDigits = 6,
     List<PageLabelRange>? pageLabels,
     Map<int, String>? pageTexts,
+    Map<int, List<DocTextLine>>? pageTextLines,
     Map<int, int>? pageRotations,
     List<int>? hiddenPages,
     List<int>? pageOrder,
     List<DocTocEntry>? toc,
+    this.squeeze,
   })  : pageLabels = pageLabels ?? [],
         pageTexts = pageTexts ?? {},
+        pageTextLines = pageTextLines ?? {},
         pageRotations = pageRotations ?? {},
         hiddenPages = hiddenPages ?? [],
         pageOrder = pageOrder ?? [],
@@ -275,10 +329,15 @@ class MatterDoc {
         'batesDigits': batesDigits,
         'pageLabels': pageLabels.map((e) => e.toJson()).toList(),
         'pageTexts': pageTexts.map((k, v) => MapEntry('$k', v)),
+        if (pageTextLines.isNotEmpty)
+          'pageTextLines': pageTextLines.map(
+            (k, v) => MapEntry('$k', v.map((l) => l.toJson()).toList()),
+          ),
         'pageRotations': pageRotations.map((k, v) => MapEntry('$k', v)),
         'hiddenPages': hiddenPages,
         'pageOrder': pageOrder,
         'toc': toc.map((t) => t.toJson()).toList(),
+        if (squeeze != null) 'squeeze': squeeze,
       };
 
   factory MatterDoc.fromJson(Map<String, dynamic> json) {
@@ -288,6 +347,21 @@ class MatterDoc {
       for (final e in rawPt.entries) {
         final k = int.tryParse('${e.key}');
         if (k != null && e.value is String) pt[k] = e.value as String;
+      }
+    }
+    final ptl = <int, List<DocTextLine>>{};
+    final rawPtl = json['pageTextLines'];
+    if (rawPtl is Map) {
+      for (final e in rawPtl.entries) {
+        final k = int.tryParse('${e.key}');
+        final rawLines = e.value;
+        if (k == null || rawLines is! List) continue;
+        final lines = <DocTextLine>[];
+        for (final rawLine in rawLines) {
+          final line = DocTextLine.fromJson(rawLine);
+          if (line != null) lines.add(line);
+        }
+        if (lines.isNotEmpty) ptl[k] = lines;
       }
     }
     final pr = <int, int>{};
@@ -317,6 +391,7 @@ class MatterDoc {
           .map((e) => PageLabelRange.fromJson(Map<String, dynamic>.from(e)))
           .toList(),
       pageTexts: pt,
+      pageTextLines: ptl,
       pageRotations: pr,
       hiddenPages: ((json['hiddenPages'] as List?) ?? const [])
           .whereType<num>()
@@ -330,6 +405,9 @@ class MatterDoc {
           .whereType<Map>()
           .map((e) => DocTocEntry.fromJson(Map<String, dynamic>.from(e)))
           .toList(),
+      squeeze: json['squeeze'] is Map
+          ? Map<String, dynamic>.from(json['squeeze'] as Map)
+          : null,
     );
   }
 }
@@ -403,6 +481,8 @@ class PdfHighlight {
   final int page;
   String text;
   final List<double> rectNorm; // [x, y, w, h] in 0..1
+  /// Optional per-line normalized rects `[x, y, w, h]` for multi-line highlights.
+  final List<List<double>>? rects;
   String tag;
   int color;
 
@@ -412,6 +492,7 @@ class PdfHighlight {
     required this.page,
     required this.text,
     required this.rectNorm,
+    this.rects,
     this.tag = 'key-fact',
     this.color = 0xFFFFE566,
   });
@@ -420,28 +501,59 @@ class PdfHighlight {
       ? Rect.fromLTWH(rectNorm[0], rectNorm[1], rectNorm[2], rectNorm[3])
       : const Rect.fromLTWH(0.1, 0.2, 0.7, 0.05);
 
+  /// Returns per-line rects when available, falling back to `[rect]`.
+  List<Rect> get effectiveRects {
+    final multi = rects;
+    if (multi != null && multi.isNotEmpty) {
+      final out = <Rect>[];
+      for (final r in multi) {
+        if (r.length >= 4) {
+          out.add(Rect.fromLTWH(r[0], r[1], r[2], r[3]));
+        }
+      }
+      if (out.isNotEmpty) return out;
+    }
+    return [rect];
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'docId': docId,
         'page': page,
         'text': text,
         'rectNorm': rectNorm,
+        if (rects != null && rects!.isNotEmpty) 'rects': rects,
         'tag': tag,
         'color': color,
       };
 
-  factory PdfHighlight.fromJson(Map<String, dynamic> json) => PdfHighlight(
-        id: json['id'] as String? ?? newId('hl_'),
-        docId: json['docId'] as String? ?? '',
-        page: (json['page'] as num?)?.toInt() ?? 1,
-        text: json['text'] as String? ?? '',
-        rectNorm: ((json['rectNorm'] as List?) ?? const [0.1, 0.2, 0.7, 0.06])
-            .whereType<num>()
-            .map((e) => e.toDouble())
-            .toList(),
-        tag: json['tag'] as String? ?? 'key-fact',
-        color: (json['color'] as num?)?.toInt() ?? 0xFFFFE566,
-      );
+  factory PdfHighlight.fromJson(Map<String, dynamic> json) {
+    final rawRects = json['rects'];
+    List<List<double>>? parsedRects;
+    if (rawRects is List) {
+      final list = <List<double>>[];
+      for (final entry in rawRects) {
+        if (entry is List) {
+          final nums = entry.whereType<num>().map((e) => e.toDouble()).toList();
+          if (nums.length >= 4) list.add(nums);
+        }
+      }
+      if (list.isNotEmpty) parsedRects = list;
+    }
+    return PdfHighlight(
+      id: json['id'] as String? ?? newId('hl_'),
+      docId: json['docId'] as String? ?? '',
+      page: (json['page'] as num?)?.toInt() ?? 1,
+      text: json['text'] as String? ?? '',
+      rectNorm: ((json['rectNorm'] as List?) ?? const [0.1, 0.2, 0.7, 0.06])
+          .whereType<num>()
+          .map((e) => e.toDouble())
+          .toList(),
+      rects: parsedRects,
+      tag: json['tag'] as String? ?? 'key-fact',
+      color: (json['color'] as num?)?.toInt() ?? 0xFFFFE566,
+    );
+  }
 }
 
 class DocLink {
@@ -511,7 +623,13 @@ class Excerpt {
   String? stackId;
   int stackOrder;
   bool stackCollapsed;
+  bool collapsed;
   List<double>? rectNorm;
+  /// Optional excerpt shape (`'rect'` or `'polygon'`), freeform polygon points,
+  /// and optional encoded mask data for Phase 1.4 freeform excerpts.
+  String? shape;
+  List<Offset>? polygon;
+  String? mask;
   final int createdAt;
 
   Excerpt({
@@ -533,7 +651,11 @@ class Excerpt {
     this.stackId,
     this.stackOrder = 0,
     this.stackCollapsed = false,
+    this.collapsed = false,
     this.rectNorm,
+    this.shape,
+    this.polygon,
+    this.mask,
     required this.createdAt,
   }) : tags = tags ?? [];
 
@@ -560,32 +682,59 @@ class Excerpt {
         'stackId': stackId,
         'stackOrder': stackOrder,
         'stackCollapsed': stackCollapsed,
+        'collapsed': collapsed,
         'rectNorm': rectNorm,
+        if (shape != null) 'shape': shape,
+        if (polygon != null && polygon!.isNotEmpty)
+          'polygon': [
+            for (final p in polygon!) [p.dx, p.dy],
+          ],
+        if (mask != null) 'mask': mask,
         'createdAt': createdAt,
       };
 
-  factory Excerpt.fromJson(Map<String, dynamic> json) => Excerpt(
-        id: json['id'] as String? ?? newId('e_'),
-        docId: json['docId'] as String? ?? '',
-        docName: json['docName'] as String? ?? 'Document',
-        page: (json['page'] as num?)?.toInt() ?? 1,
-        x: (json['x'] as num?)?.toDouble() ?? 0,
-        y: (json['y'] as num?)?.toDouble() ?? 0,
-        w: (json['w'] as num?)?.toDouble() ?? 272,
-        h: (json['h'] as num?)?.toDouble() ?? 196,
-        note: json['note'] as String? ?? '',
-        extractedText: json['extractedText'] as String? ?? '',
-        tag: json['tag'] as String? ?? 'key-fact',
-        tags: ((json['tags'] as List?) ?? const []).whereType<String>().toList(),
-        color: (json['color'] as num?)?.toInt() ?? 0xFF2563EB,
-        cardColor: (json['cardColor'] as num?)?.toInt(),
-        workspaceId: json['workspaceId'] as String? ?? 'main',
-        stackId: json['stackId'] as String?,
-        stackOrder: (json['stackOrder'] as num?)?.toInt() ?? 0,
-        stackCollapsed: json['stackCollapsed'] as bool? ?? false,
-        rectNorm: (json['rectNorm'] as List?)?.whereType<num>().map((e) => e.toDouble()).toList(),
-        createdAt: (json['createdAt'] as num?)?.toInt() ?? nowMs(),
-      );
+  factory Excerpt.fromJson(Map<String, dynamic> json) {
+    final rawPoly = json['polygon'];
+    List<Offset>? parsedPoly;
+    if (rawPoly is List) {
+      final pts = <Offset>[];
+      for (final p in rawPoly) {
+        if (p is List && p.length >= 2 && p[0] is num && p[1] is num) {
+          pts.add(Offset((p[0] as num).toDouble(), (p[1] as num).toDouble()));
+        }
+      }
+      if (pts.isNotEmpty) parsedPoly = pts;
+    }
+    return Excerpt(
+      id: json['id'] as String? ?? newId('e_'),
+      docId: json['docId'] as String? ?? '',
+      docName: json['docName'] as String? ?? 'Document',
+      page: (json['page'] as num?)?.toInt() ?? 1,
+      x: (json['x'] as num?)?.toDouble() ?? 0,
+      y: (json['y'] as num?)?.toDouble() ?? 0,
+      w: (json['w'] as num?)?.toDouble() ?? 272,
+      h: (json['h'] as num?)?.toDouble() ?? 196,
+      note: json['note'] as String? ?? '',
+      extractedText: json['extractedText'] as String? ?? '',
+      tag: json['tag'] as String? ?? 'key-fact',
+      tags: ((json['tags'] as List?) ?? const []).whereType<String>().toList(),
+      color: (json['color'] as num?)?.toInt() ?? 0xFF2563EB,
+      cardColor: (json['cardColor'] as num?)?.toInt(),
+      workspaceId: json['workspaceId'] as String? ?? 'main',
+      stackId: json['stackId'] as String?,
+      stackOrder: (json['stackOrder'] as num?)?.toInt() ?? 0,
+      stackCollapsed: json['stackCollapsed'] as bool? ?? false,
+      collapsed: json['collapsed'] as bool? ?? false,
+      rectNorm: (json['rectNorm'] as List?)
+          ?.whereType<num>()
+          .map((e) => e.toDouble())
+          .toList(),
+      shape: json['shape'] as String?,
+      polygon: parsedPoly,
+      mask: json['mask'] as String?,
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? nowMs(),
+    );
+  }
 }
 
 class StickyNote {
@@ -673,39 +822,86 @@ class StickyNote {
 class CanvasStroke {
   final String id;
   final List<Offset> points;
+
+  /// Normalized pen pressure (0..1) per point for variable-width ink. Null for
+  /// legacy strokes saved before pressure capture existed.
+  final List<double>? pressures;
   int color;
   final double width;
   final bool highlighter;
   final String? docId;
   final int? page;
   final String workspaceId;
+  Rect? _cachedBounds;
+  /// Optional Phase 2.3 target scoping for ink-anywhere on cards:
+  /// `targetKind == 'card'` with `targetId` set to the Excerpt/StickyNote id.
+  final String? targetKind;
+  final String? targetId;
 
   CanvasStroke({
     String? id,
     required this.points,
+    this.pressures,
     required this.color,
     required this.width,
     this.highlighter = false,
     this.docId,
     this.page,
     this.workspaceId = 'main',
+    this.targetKind,
+    this.targetId,
   }) : id = id ?? newId('st_');
 
   Color get ink => colorFromInt(color, fallback: const Color(0xFF152238));
 
+  /// Lazily cached centerline bounds inflated by the maximum tapered width.
+  /// Used for viewport culling and fast erase rejection.
+  Rect get bounds {
+    final cached = _cachedBounds;
+    if (cached != null) return cached;
+    if (points.isEmpty) return _cachedBounds = Rect.zero;
+    var minX = points.first.dx, maxX = points.first.dx;
+    var minY = points.first.dy, maxY = points.first.dy;
+    for (var i = 1; i < points.length; i++) {
+      final p = points[i];
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    final pad = max(1.0, width * 0.8);
+    return _cachedBounds = Rect.fromLTRB(
+      minX - pad,
+      minY - pad,
+      maxX + pad,
+      maxY + pad,
+    );
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'points': points.map((p) => [p.dx, p.dy]).toList(),
+        if (pressures != null) 'pressures': pressures,
         'color': color,
         'width': width,
         'highlighter': highlighter,
         'docId': docId,
         'page': page,
         'workspaceId': workspaceId,
+        if (targetKind != null) 'targetKind': targetKind,
+        if (targetId != null) 'targetId': targetId,
       };
 
   factory CanvasStroke.fromJson(Map<String, dynamic> json) {
     final raw = (json['points'] as List?) ?? const [];
+    final rawPressures = json['pressures'];
+    List<double>? pressures;
+    if (rawPressures is List) {
+      pressures = rawPressures
+          .whereType<num>()
+          .map((e) => e.toDouble().clamp(0.0, 1.0))
+          .toList();
+    }
     return CanvasStroke(
       id: json['id'] as String?,
       points: raw
@@ -715,12 +911,66 @@ class CanvasStroke {
                 (p.length > 1 ? (p[1] as num).toDouble() : 0),
               ))
           .toList(),
+      pressures: pressures,
       color: (json['color'] as num?)?.toInt() ?? 0xFF152238,
       width: (json['width'] as num?)?.toDouble() ?? 2.5,
       highlighter: json['highlighter'] as bool? ?? false,
       docId: json['docId'] as String?,
       page: (json['page'] as num?)?.toInt(),
       workspaceId: json['workspaceId'] as String? ?? 'main',
+      targetKind: json['targetKind'] as String?,
+      targetId: json['targetId'] as String?,
+    );
+  }
+}
+
+/// Unified endpoint anchor for Phase 2 ink-links and cross-pane links.
+/// Supports cards, PDF pages/rects, highlights, workspace points, and strokes.
+class LinkAnchor {
+  final String kind; // 'card' | 'page' | 'highlight' | 'point' | 'stroke'
+  final String? id;
+  final String? docId;
+  final int? page;
+  final List<double>? rectNorm;
+  final double? fx; // relative 0..1 fraction (or world X when kind == 'point')
+  final double? fy; // relative 0..1 fraction (or world Y when kind == 'point')
+
+  const LinkAnchor({
+    required this.kind,
+    this.id,
+    this.docId,
+    this.page,
+    this.rectNorm,
+    this.fx,
+    this.fy,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'kind': kind,
+        if (id != null) 'id': id,
+        if (docId != null) 'docId': docId,
+        if (page != null) 'page': page,
+        if (rectNorm != null) 'rectNorm': rectNorm,
+        if (fx != null) 'fx': fx,
+        if (fy != null) 'fy': fy,
+      };
+
+  static LinkAnchor? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final m = Map<String, dynamic>.from(raw);
+    final kind = m['kind'] as String?;
+    if (kind == null || kind.isEmpty) return null;
+    return LinkAnchor(
+      kind: kind,
+      id: m['id'] as String?,
+      docId: m['docId'] as String?,
+      page: (m['page'] as num?)?.toInt(),
+      rectNorm: (m['rectNorm'] as List?)
+          ?.whereType<num>()
+          .map((e) => e.toDouble())
+          .toList(),
+      fx: (m['fx'] as num?)?.toDouble(),
+      fy: (m['fy'] as num?)?.toDouble(),
     );
   }
 }
@@ -731,6 +981,9 @@ class CanvasLink {
   final String toId;
   String label;
   String workspaceId;
+  /// Optional unified anchor metadata (backward-compatible with legacy links).
+  final LinkAnchor? fromAnchor;
+  final LinkAnchor? toAnchor;
 
   CanvasLink({
     required this.id,
@@ -738,6 +991,8 @@ class CanvasLink {
     required this.toId,
     this.label = '',
     this.workspaceId = 'main',
+    this.fromAnchor,
+    this.toAnchor,
   });
 
   Map<String, dynamic> toJson() => {
@@ -746,6 +1001,8 @@ class CanvasLink {
         'toId': toId,
         'label': label,
         'workspaceId': workspaceId,
+        if (fromAnchor != null) 'fromAnchor': fromAnchor!.toJson(),
+        if (toAnchor != null) 'toAnchor': toAnchor!.toJson(),
       };
 
   factory CanvasLink.fromJson(Map<String, dynamic> json) => CanvasLink(
@@ -754,6 +1011,8 @@ class CanvasLink {
         toId: json['toId'] as String? ?? '',
         label: json['label'] as String? ?? '',
         workspaceId: json['workspaceId'] as String? ?? 'main',
+        fromAnchor: LinkAnchor.fromJson(json['fromAnchor']),
+        toAnchor: LinkAnchor.fromJson(json['toAnchor']),
       );
 }
 
@@ -1038,6 +1297,7 @@ class NotebookStroke {
   double width;
   bool highlighter;
   String tip; // 'pen' | 'pencil' | 'marker' | 'highlighter'
+  Rect? _cachedBounds;
 
   NotebookStroke({
     String? id,
@@ -1049,6 +1309,29 @@ class NotebookStroke {
   }) : id = id ?? newId('nk_');
 
   Color get ink => colorFromInt(color, fallback: const Color(0xFF152238));
+
+  /// Lazily cached bounds inflated by the maximum tapered width.
+  Rect get bounds {
+    final cached = _cachedBounds;
+    if (cached != null) return cached;
+    if (points.isEmpty) return _cachedBounds = Rect.zero;
+    var minX = points.first.offset.dx, maxX = points.first.offset.dx;
+    var minY = points.first.offset.dy, maxY = points.first.offset.dy;
+    for (var i = 1; i < points.length; i++) {
+      final p = points[i].offset;
+      if (p.dx < minX) minX = p.dx;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    final pad = max(1.0, width * 0.8);
+    return _cachedBounds = Rect.fromLTRB(
+      minX - pad,
+      minY - pad,
+      maxX + pad,
+      maxY + pad,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,

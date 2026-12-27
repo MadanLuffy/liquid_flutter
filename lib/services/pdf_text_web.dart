@@ -1,6 +1,61 @@
+import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
+
+import '../models/app_models.dart';
+
+/// Extracts page text and normalized line boxes via the PDF.js helper exposed
+/// on `globalThis.pdfExtractTextData` in `web/index.html`.
+Future<({Map<int, String> texts, Map<int, List<DocTextLine>> lines})>
+    extractPdfTextDataImpl(Uint8List bytes) async {
+  final texts = <int, String>{};
+  final lines = <int, List<DocTextLine>>{};
+  try {
+    final fn = globalContext['pdfExtractTextData'];
+    if (fn == null) return (texts: texts, lines: lines);
+    final copy = Uint8List.fromList(bytes);
+    final res = globalContext.callMethod<JSAny?>(
+      'pdfExtractTextData'.toJS,
+      copy.toJS,
+    );
+    final encoded = (await (res as JSPromise<JSString>).toDart).toDart;
+    final decoded = jsonDecode(encoded);
+    if (decoded is! Map) return (texts: texts, lines: lines);
+    final rawTexts = decoded['texts'];
+    if (rawTexts is Map) {
+      for (final e in rawTexts.entries) {
+        final page = int.tryParse('${e.key}');
+        final value = e.value;
+        if (page != null && value is String && value.trim().isNotEmpty) {
+          texts[page] = value;
+        }
+      }
+    }
+    final rawLines = decoded['lines'];
+    if (rawLines is Map) {
+      for (final e in rawLines.entries) {
+        final page = int.tryParse('${e.key}');
+        final rawList = e.value;
+        if (page == null || rawList is! List) continue;
+        final out = <DocTextLine>[];
+        for (final raw in rawList) {
+          final line = DocTextLine.fromJson(raw);
+          if (line != null) out.add(line);
+        }
+        if (out.isNotEmpty) lines[page] = out;
+      }
+    }
+  } catch (_) {}
+  // Backward-compatible fallback when only the legacy text-only helper exists.
+  if (texts.isEmpty) {
+    try {
+      final fallback = await extractPdfPageTextsImpl(bytes);
+      texts.addAll(fallback);
+    } catch (_) {}
+  }
+  return (texts: texts, lines: lines);
+}
 
 Future<Map<int, String>> extractPdfPageTextsImpl(Uint8List bytes) async {
   final out = <int, String>{};
@@ -20,8 +75,12 @@ Future<Map<int, String>> extractPdfPageTextsImpl(Uint8List bytes) async {
 
     for (var p = 1; p <= limit; p++) {
       try {
-        final page = await doc.callMethod<JSPromise<JSObject>>('getPage'.toJS, p.toJS).toDart;
-        final content = await page.callMethod<JSPromise<JSObject>>('getTextContent'.toJS).toDart;
+        final page = await doc
+            .callMethod<JSPromise<JSObject>>('getPage'.toJS, p.toJS)
+            .toDart;
+        final content = await page
+            .callMethod<JSPromise<JSObject>>('getTextContent'.toJS)
+            .toDart;
         final items = content['items'] as JSArray<JSObject>?;
         if (items == null) continue;
         final lines = <String>[];
