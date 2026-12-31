@@ -770,12 +770,15 @@ class LiveInkController extends ChangeNotifier {
     final minSq = minDistance > 0 ? minDistance * minDistance : 1e-10;
     rawPoint = p;
     if (distSq < minSq) {
-      notifyListeners();
       return;
     }
 
     final rawDist = math.sqrt(distSq);
-    final speed = rawDist / dt; // logical px per ms
+    // In normalized PDF space (0..1), scale distance to approximate page pixels
+    // so velocity-based smoothing and pressure fallback stay responsive.
+    final isNormalized = minDistance > 0 && minDistance < 0.01;
+    final pxDist = isNormalized ? rawDist * 700.0 : rawDist;
+    final speed = pxDist / dt; // approximate logical px per ms
     double targetPressure;
     if (pressure != null) {
       _hasRealPressure = true;
@@ -795,15 +798,15 @@ class LiveInkController extends ChangeNotifier {
     if (smoothingEnabled) {
       final prev = points.last;
       // Fast movement -> follow raw input closely; slow movement -> filter more.
-      final alpha = (0.42 + speed * 0.55).clamp(0.42, 0.95);
+      final alpha = (0.52 + speed * 0.48).clamp(0.52, 0.96);
       out = Offset(
         prev.dx + (p.dx - prev.dx) * alpha,
         prev.dy + (p.dy - prev.dy) * alpha,
       );
       final fdx = out.dx - prev.dx;
       final fdy = out.dy - prev.dy;
-      if (fdx * fdx + fdy * fdy < 0.0025) {
-        notifyListeners();
+      final minFilteredSq = isNormalized ? minSq : 0.0025;
+      if (fdx * fdx + fdy * fdy < minFilteredSq) {
         return;
       }
     }

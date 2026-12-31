@@ -3980,7 +3980,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final metrics = tp.computeLineMetrics();
     final out = <Rect>[];
     final texts = <String>[];
-    var y = 34.0;
+    var y = 0.0;
     for (final lm in metrics) {
       final midY = y + lm.height * 0.5;
       final pos = tp.getPositionForOffset(Offset(1.0, midY));
@@ -4170,17 +4170,34 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       }
     }
 
+    final hitRect = baseRect.inflate(0.005);
     final selected = <DocTextLine>[];
-    const lineCols = 5;
-    const lineRows = 3;
+    const lineCols = 7;
+    const lineRows = 5;
     for (final line in lines) {
       final lr = line.rect;
-      if (lr.right < baseRect.left ||
-          lr.left > baseRect.right ||
-          lr.bottom < baseRect.top ||
-          lr.top > baseRect.bottom) {
+      if (lr.right < hitRect.left ||
+          lr.left > hitRect.right ||
+          lr.bottom < hitRect.top ||
+          lr.top > hitRect.bottom) {
         continue;
       }
+
+      if (basePoly == null) {
+        // For rectangular clip selections, use exact overlap ratios with a
+        // forgiving vertical threshold so grazing the top/bottom line of a
+        // multi-line selection (e.g. line 1 of 10) never silently drops it.
+        final inter = lr.intersect(hitRect);
+        final vOverlap =
+            lr.height > 0 ? (inter.height / lr.height).clamp(0.0, 1.0) : 0.0;
+        final hOverlap =
+            lr.width > 0 ? (inter.width / lr.width).clamp(0.0, 1.0) : 0.0;
+        if (vOverlap >= 0.20 && hOverlap >= 0.08) {
+          selected.add(line);
+          continue;
+        }
+      }
+
       var lineInside = 0;
       for (var ry = 0; ry < lineRows; ry++) {
         for (var rx = 0; rx < lineCols; rx++) {
@@ -4189,20 +4206,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             lr.top + lr.height * ((ry + 0.5) / lineRows),
           );
           if (basePoly == null) {
-            if (baseRect.inflate(0.004).contains(p)) lineInside++;
+            if (hitRect.contains(p)) lineInside++;
           } else if (_pointInPolygon(basePoly, p)) {
             lineInside++;
           }
         }
       }
       final lineFrac = lineInside / (lineCols * lineRows);
-      final expanded = lr.inflate(0.0015);
+      final expanded = lr.inflate(0.002);
       var selInsideLine = 0;
       for (final p in selectionPoints) {
         if (expanded.contains(p)) selInsideLine++;
       }
       final selFrac = selInsideLine / selectionPoints.length;
-      if (lineFrac >= 0.34 || selFrac >= 0.30) {
+      if (lineFrac >= 0.14 || lineInside >= 4 || selFrac >= 0.25) {
         selected.add(line);
       }
     }
