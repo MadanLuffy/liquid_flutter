@@ -588,7 +588,9 @@ class _HomeScreenState extends State<HomeScreen> {
   List<Matter> get _visibleMatters {
     final q = _query.trim().toLowerCase();
     final list = _lib.visibleMatters.where((m) {
-      if (m.folderId != _activeFolderId) return false;
+      if (q.isEmpty && _activeFolderId != null && m.folderId != _activeFolderId) {
+        return false;
+      }
       if (q.isEmpty) return true;
       return m.name.toLowerCase().contains(q) ||
           m.client.toLowerCase().contains(q) ||
@@ -698,9 +700,12 @@ class _HomeScreenState extends State<HomeScreen> {
                     _dashNavItem(
                       icon: Icons.grid_view_rounded,
                       label: 'Library',
-                      active: _view == HomeView.library,
+                      active: _view == HomeView.library && _activeFolderId == null,
                       onTap: () {
-                        setState(() => _view = HomeView.library);
+                        setState(() {
+                          _view = HomeView.library;
+                          _activeFolderId = null;
+                        });
                         if (asDrawer) Navigator.pop(context);
                       },
                     ),
