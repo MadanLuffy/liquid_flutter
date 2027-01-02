@@ -936,16 +936,18 @@ class LibraryService extends ChangeNotifier {
     Uint8List bytes, {
     bool notify = true,
   }) async {
+    // Keep an untouched copy because pdf.js transfers/detaches passed buffers.
+    final storedBytes = Uint8List.fromList(bytes);
     int pages = 1;
     try {
-      pages = await PdfService.instance.pageCount(bytes);
+      pages = await PdfService.instance.pageCount(Uint8List.fromList(storedBytes));
     } catch (_) {
       pages = 1;
     }
     Map<int, String> extractedTexts = const {};
     Map<int, List<DocTextLine>> extractedLines = const {};
     try {
-      final data = await extractPdfTextData(bytes);
+      final data = await extractPdfTextData(Uint8List.fromList(storedBytes));
       extractedTexts = data.texts;
       extractedLines = data.lines;
       if (extractedTexts.isNotEmpty) {
@@ -957,12 +959,12 @@ class LibraryService extends ChangeNotifier {
       id: newId('d_'),
       name: name.trim().isEmpty ? 'Document.pdf' : name.trim(),
       pageCount: pages,
-      size: bytes.length,
+      size: storedBytes.length,
       importedAt: nowMs(),
       pageTexts: extractedTexts,
       pageTextLines: extractedLines,
     );
-    await StorageService.instance.setBytes(doc.pdfKey, bytes);
+    await StorageService.instance.setBytes(doc.pdfKey, storedBytes);
     matter.docs.add(doc);
     matter.updatedAt = nowMs();
     _scheduleSave(matterId: matter.id);

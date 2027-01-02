@@ -62,7 +62,9 @@ class PdfService {
     Object? lastError;
     for (var attempt = 0; attempt < 10; attempt++) {
       try {
-        return await PdfDocument.openData(bytes);
+        // Always pass a fresh copy so pdf.js worker transfer cannot detach
+        // the caller's Uint8List (causes IndexedDB DataCloneError on web).
+        return await PdfDocument.openData(Uint8List.fromList(bytes));
       } catch (e) {
         lastError = e;
         await Future<void>.delayed(const Duration(milliseconds: 250));
