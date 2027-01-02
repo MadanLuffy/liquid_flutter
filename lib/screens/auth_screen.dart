@@ -102,13 +102,6 @@ class _AuthScreenState extends State<AuthScreen> {
     Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
-  Future<void> _fillDemoAccount() async {
-    _emailCtrl.text = AuthService.demoEmail;
-    _passCtrl.text = AuthService.demoPassword;
-    if (_register) setState(() => _register = false);
-    await _submit();
-  }
-
   @override
   Widget build(BuildContext context) {
     final isDark = context.isDark;
@@ -422,39 +415,6 @@ class _AuthScreenState extends State<AuthScreen> {
                                       label: const Text(
                                         'Continue without an account',
                                         style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-                                      ),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    InkWell(
-                                      onTap: _loading ? null : _fillDemoAccount,
-                                      borderRadius: BorderRadius.circular(10),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                                        decoration: BoxDecoration(
-                                          color: context.accent.withValues(alpha: 0.08),
-                                          borderRadius: BorderRadius.circular(10),
-                                          border: Border.all(color: context.accent.withValues(alpha: 0.18)),
-                                        ),
-                                        child: Row(
-                                          children: [
-                                            Icon(Icons.science_outlined, size: 15, color: context.accent),
-                                            const SizedBox(width: 8),
-                                            Expanded(
-                                              child: Text(
-                                                'Demo: ${AuthService.demoEmail} / ${AuthService.demoPassword}',
-                                                style: TextStyle(fontSize: 11.5, color: soft),
-                                              ),
-                                            ),
-                                            Text(
-                                              'Sign in',
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w700,
-                                                color: context.accent,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
                                       ),
                                     ),
                                     const SizedBox(height: 14),
