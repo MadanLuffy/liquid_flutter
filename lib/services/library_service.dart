@@ -401,6 +401,7 @@ class LibraryService extends ChangeNotifier {
     final matter = await _buildSampleMatter(owner);
     _matters.add(matter);
     _scheduleSave(matterId: matter.id);
+    await _flush();
     notifyListeners();
     return matter;
   }
@@ -924,6 +925,7 @@ class LibraryService extends ChangeNotifier {
       await addPdfToMatter(matter, pdf.name, pdf.bytes, notify: false);
     }
     _scheduleSave(matterId: matter.id);
+    await _flush();
     notifyListeners();
     return matter;
   }
@@ -964,7 +966,10 @@ class LibraryService extends ChangeNotifier {
     matter.docs.add(doc);
     matter.updatedAt = nowMs();
     _scheduleSave(matterId: matter.id);
-    if (notify) notifyListeners();
+    if (notify) {
+      await _flush();
+      notifyListeners();
+    }
     return doc;
   }
 
@@ -1781,6 +1786,7 @@ class LibraryService extends ChangeNotifier {
     final matter = Matter.fromJson(matterJson);
     _matters.add(matter);
     _scheduleSave(matterId: matter.id);
+    await _flush();
     notifyListeners();
     return matter;
   }
