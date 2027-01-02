@@ -920,11 +920,8 @@ class LibraryService extends ChangeNotifier {
       lastOpenedAt: nowMs(),
     );
     _matters.add(matter);
-    if (pdfs.isNotEmpty) {
-      notifyListeners();
-    }
     for (final pdf in pdfs) {
-      await addPdfToMatter(matter, pdf.name, pdf.bytes, notify: true);
+      await addPdfToMatter(matter, pdf.name, pdf.bytes, notify: false);
     }
     _scheduleSave(matterId: matter.id);
     notifyListeners();

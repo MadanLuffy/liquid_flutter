@@ -326,6 +326,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   void _onLibChanged() {
     if (!mounted) return;
+    if (_activeDoc == null && widget.matter.docs.isNotEmpty) {
+      _activeDoc = widget.matter.docs.first;
+      final vis = _activeDoc!.visiblePages;
+      _activePage = vis.isNotEmpty ? vis.first : 1;
+    }
     _refreshIntelCaches();
     if (!_docTransforming &&
         (_docZoom - _lib.settings.pdfZoom).abs() > 0.01) {
@@ -3185,7 +3190,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   // -------------------------------------------------------------------------
 
   Widget _buildDocumentPane() {
-    final doc = _activeDoc;
+    var doc = _activeDoc;
+    if (doc == null && widget.matter.docs.isNotEmpty) {
+      doc = widget.matter.docs.first;
+      _activeDoc = doc;
+      final vis = doc.visiblePages;
+      _activePage = vis.isNotEmpty ? vis.first : 1;
+    }
     if (doc == null) {
       return Container(
         color: context.dashBg,
