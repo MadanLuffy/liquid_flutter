@@ -156,10 +156,10 @@ class ApiService {
           host == '::1') {
         return 'http://127.0.0.1:3002';
       }
-      // On HTTPS deployments without BRIEFLY_API_URL, use same-origin so
-      // reverse-proxied /api routes work without mixed-content errors.
+      // On HTTPS deployments without BRIEFLY_API_URL, default to the live
+      // Render API service so login, sharing, AI, and sync work out of the box.
       if (Uri.base.scheme == 'https') {
-        return Uri.base.origin;
+        return 'https://briefly-prcq.onrender.com';
       }
       return 'http://$host:3002';
     }
