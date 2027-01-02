@@ -283,7 +283,9 @@ class _HomeScreenState extends State<HomeScreen> {
       folderId: _activeFolderId,
       pdfs: files,
     );
-    if (mounted) await _openMatter(matter);
+    if (!mounted) return;
+    setState(() => _view = HomeView.library);
+    await _openMatter(matter);
   }
 
   Future<void> _showNewMatterModal() async {
