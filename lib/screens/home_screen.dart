@@ -16,6 +16,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_modals.dart';
 import '../widgets/app_widgets.dart';
 import '../widgets/brand_mark.dart';
+import '../widgets/download_app_modal.dart';
 import '../widgets/workspace/global_search_modal.dart';
 import 'auth_screen.dart';
 import 'notebook_screen.dart';
@@ -1222,6 +1223,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   icon: const Icon(Icons.travel_explore_rounded, size: 19),
                   visualDensity: VisualDensity.compact,
                 ),
+                const DownloadAppButton(iconOnly: true),
                 const SizedBox(width: 6),
               ],
               if (_view == HomeView.notebooks) ...[

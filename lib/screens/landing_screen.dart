@@ -7,6 +7,7 @@ import '../services/library_service.dart';
 import '../services/theme_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/brand_mark.dart';
+import '../widgets/download_app_modal.dart';
 import 'auth_screen.dart';
 import 'workspace_screen.dart';
 
@@ -272,6 +273,8 @@ class _LandingScreenState extends State<LandingScreen> {
                       color: soft,
                     ),
                   ),
+                  SizedBox(width: compact ? 2 : 6),
+                  DownloadAppButton(compact: compact, iconOnly: compact),
                   SizedBox(width: compact ? 2 : 6),
                   TextButton(
                     onPressed: () => _openAuth(),

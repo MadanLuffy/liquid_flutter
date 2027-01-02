@@ -198,6 +198,28 @@
       return JSON.stringify(out);
     };
   </script>
+  <script>
+    let _brieflyInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      _brieflyInstallPrompt = e;
+    });
+    window.addEventListener('appinstalled', () => {
+      _brieflyInstallPrompt = null;
+    });
+    globalThis.brieflyCanInstall = () => _brieflyInstallPrompt !== null;
+    globalThis.brieflyPromptInstall = async () => {
+      if (!_brieflyInstallPrompt) return 'unavailable';
+      try {
+        _brieflyInstallPrompt.prompt();
+        const choice = await _brieflyInstallPrompt.userChoice;
+        _brieflyInstallPrompt = null;
+        return choice && choice.outcome === 'accepted' ? 'accepted' : 'dismissed';
+      } catch (_) {
+        return 'unavailable';
+      }
+    };
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ import '../services/library_service.dart';
 import '../services/theme_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/brand_mark.dart';
+import '../widgets/download_app_modal.dart';
 import 'workspace_screen.dart';
 
 class AuthScreen extends StatefulWidget {
@@ -177,6 +178,8 @@ class _AuthScreenState extends State<AuthScreen> {
                               color: soft,
                             ),
                           ),
+                          const SizedBox(width: 6),
+                          const DownloadAppButton(compact: true),
                           const SizedBox(width: 6),
                           InkWell(
                             onTap: () => Navigator.pop(context),
